@@ -208,6 +208,11 @@ endif()
 if (MSVC)
     # Disable identical code folding, since this breaks mod function patching as multiple functions can get merged into one.
     target_link_options(DK64Recompiled PRIVATE /OPT:NOICF)
+    # Splitscreen fork: a symbol map beside the exe (build-cmake/DK64Recompiled.map), so the crash
+    # recorder's module+offset frames (main.cpp, dk64_crash_veh) can be resolved to function names -
+    # recompiled N64 functions included - by mods/dk64_splitscreen_main_game/tools/ss_crash.py. The
+    # build is Release without a PDB; a map costs one relink and nothing at runtime.
+    target_link_options(DK64Recompiled PRIVATE /MAP)
 elseif (APPLE)
     # Use a wrapper around ld64 that respects segprot's `max_prot` value in order
     # to make our executable memory writable (required for mod function patching)

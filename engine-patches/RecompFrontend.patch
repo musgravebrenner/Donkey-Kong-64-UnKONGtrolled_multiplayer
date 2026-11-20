@@ -1,0 +1,587 @@
+diff --git a/recompinput/include/recompinput/input_state.h b/recompinput/include/recompinput/input_state.h
+index 1961e29..25e32b8 100644
+--- a/recompinput/include/recompinput/input_state.h
++++ b/recompinput/include/recompinput/input_state.h
+@@ -1,6 +1,7 @@
+ #pragma once
+ 
+ #include <span>
++#include <vector>
+ 
+ // disable warning: '/*' within block comment [-Wcomment] for GamepadMotion.hpp
+ #pragma GCC diagnostic push
+@@ -12,6 +13,30 @@
+ #include "recompinput/recompinput.h"
+ 
+ namespace recompinput {
++    /* TEMPORARY splitscreen-debugging scaffolding (remove before release).
++     *
++     * Writes a tailable log file so input state can be watched live while
++     * playing. A log file is necessary because --show-console does
++     * AllocConsole()+freopen("CONOUT$", "w", stdout) (src/main/main.cpp),
++     * which clobbers any shell-level stdout redirect, so a plain
++     * `game.exe > log.txt` captures nothing.
++     *
++     * CRITICAL CONSTRAINT: recomp_puts and recomp_update_inputs (and hence
++     * poll_inputs) are called from the RECOMPILED GAME'S thread, whose stack
++     * is sized from the original N64 osCreateThread call and is far smaller
++     * than a host thread's. Doing real stdio there (fopen/vfprintf, or even
++     * fputc once stdout is unbuffered) overruns it and trips
++     * STATUS_STACK_BUFFER_OVERRUN (0xC0000409) during boot. So anything
++     * callable from game-thread context must do nothing but cheap atomic
++     * stores; all formatting and file I/O happens on the dedicated logger
++     * thread started by dbg_start_logging().
++     *
++     * Log path comes from the DK64_INPUT_LOG env var, else
++     * "dk64_input_debug.log" relative to the working directory. */
++    void dbg_start_logging();      // call once from main(), on the main thread
++    void dbg_log(const char* fmt, ...);  // safe only off the game thread
++    void dbg_log_putc(char c);     // game-thread safe: lock-free ring push
++
+     struct ControllerState {
+         SDL_GameController* controller;
+         std::array<float, 3> latest_accelerometer;
+@@ -44,6 +69,7 @@ namespace recompinput {
+     bool all_input_disabled();
+     ControllerState &get_controller_state(SDL_JoystickID joystick_id);
+     SDL_GameController *get_controller_from_joystick_id(SDL_JoystickID joystick_id);
++    std::vector<SDL_GameController*> get_all_detected_controllers();
+     void add_controller_state(SDL_JoystickID joystick_id, SDL_GameController* controller);
+     void remove_controller_state(SDL_JoystickID joystick_id);
+     void add_rotation_deltas(SDL_JoystickID joystick_id, float rot_x, float rot_y);
+diff --git a/recompinput/include/recompinput/players.h b/recompinput/include/recompinput/players.h
+index 6c59b61..75db885 100644
+--- a/recompinput/include/recompinput/players.h
++++ b/recompinput/include/recompinput/players.h
+@@ -26,6 +26,42 @@ namespace recompinput {
+         bool get_player_is_assigned(int player_index, bool temp_player = false);
+         bool has_enough_players_assigned();
+         InputDevice get_player_input_device(int player_index, bool temp_player = false);
++
++        /* Exits single-player mode and assigns the first `count` currently
++         * connected controllers (in detection order) directly to player
++         * slots 0..count-1, bypassing the interactive "Assign Players"
++         * modal. For games that want to auto-start a known number of
++         * splitscreen players without requiring the player to manually
++         * press a button on each controller first. Passing count<=1 just
++         * re-enables single-player mode instead. */
++        void auto_assign_first_n_controllers(size_t count);
++
++        /* True once the player has committed an assignment through the Assign
++         * Players UI. While true, auto_assign_first_n_controllers() is a no-op,
++         * so a game that auto-assigns per map load cannot override a choice the
++         * player made deliberately. clear_manual_assignment() hands control
++         * back to auto-assignment. */
++        bool is_manually_assigned();
++        void clear_manual_assignment();
++
++        /* How many players the host is actually set up to drive: the committed
++         * manual assignment if there is one, otherwise the number of connected
++         * controllers. This is the number a game should scale itself to. */
++        size_t get_effective_player_count();
++
++        /* A player chose to leave a running splitscreen session (DK64 fork). Their
++         * controller is "benched": removed from its slot now (later slots shift down
++         * one, keeping their own controllers and profiles), skipped by
++         * auto_assign_first_n_controllers(), and not counted by
++         * get_effective_player_count(). A benched controller also never drives the
++         * game when only one player is left: that case uses a normal one-slot
++         * assignment rather than single-player mode, which would merge every
++         * connected controller - the benched one included - into player 1.
++         * Returns false if the slot was not assigned. */
++        bool bench_player(int player_index);
++        /* Un-bench everything (the session ended - back at the main menu). */
++        void clear_benched_players();
++        size_t get_benched_player_count();
+     }
+ 
+     namespace playerassignment {
+diff --git a/recompinput/src/input_state.cpp b/recompinput/src/input_state.cpp
+index 03ed871..4cb9d8c 100644
+--- a/recompinput/src/input_state.cpp
++++ b/recompinput/src/input_state.cpp
+@@ -1,7 +1,13 @@
+ #include <algorithm>
++#include <cstdio>
++#include <cstdarg>
++#include <cstdlib>
++#include <string>
+ #include <mutex>
+ #include <span>
+ #include <atomic>
++#include <thread>
++#include <chrono>
+ 
+ #include "recompinput/recompinput.h"
+ #include "recompinput/input_state.h"
+@@ -14,6 +20,187 @@ using namespace recompinput;
+ template <typename T>
+ using InputArray = std::array<T, max_num_players_supported>;
+ 
++/* ---------------------------------------------------------------------------
++ * TEMPORARY splitscreen input debugging scaffolding. Remove before release.
++ *
++ * Everything here exists to answer one question that static analysis has not
++ * settled: when the game asks for input, WHICH player slots does it actually
++ * ask about, and does each slot's assigned controller produce anything?
++ *
++ * The per-slot query counters below are the decisive discriminator:
++ *   - slot 1 shows btn_q=0 and axis_q=0  -> the GAME never asks for player 2's
++ *     input at all, so the break is upstream of recompinput (most likely the
++ *     runtime reporting only one N64 controller present, so the game never
++ *     polls port 1).
++ *   - slot 1 shows queries but nonzero=0 -> the game does ask, and the break is
++ *     here in the host-side device->slot delivery.
++ * ------------------------------------------------------------------------- */
++namespace {
++    std::mutex dbg_mutex;
++
++    FILE* dbg_file() {
++        static FILE* handle = [] {
++            /* Default next to the config files rather than the working
++             * directory, so the log lands somewhere predictable no matter how
++             * the game was launched (shortcut, explorer, shell). */
++            std::string path;
++            const char* env = getenv("DK64_INPUT_LOG");
++            if (env != nullptr && env[0] != '\0') {
++                path = env;
++            }
++            else {
++                const char* local_appdata = getenv("LOCALAPPDATA");
++                path = local_appdata != nullptr
++                    ? std::string(local_appdata) + "\\DK64Recompiled\\dk64_input_debug.log"
++                    : "dk64_input_debug.log";
++            }
++
++            FILE* f = fopen(path.c_str(), "w");
++            if (f != nullptr) {
++                fprintf(f, "[dbglog] log opened: %s\n", path.c_str());
++                fflush(f);
++            }
++            return f;
++        }();
++        return handle;
++    }
++
++    /* Lock-free ring buffer. Producers are game-thread callers of
++     * dbg_log_putc, which must stay stack-trivial; the logger thread is the
++     * only consumer and the only thing that touches the file. */
++    constexpr size_t dbg_ring_size = 1u << 16;
++    char dbg_ring[dbg_ring_size];
++    std::atomic_size_t dbg_ring_write{ 0 };
++    size_t dbg_ring_read = 0;
++
++    struct SlotActivity {
++        std::atomic_uint32_t button_queries{ 0 };
++        std::atomic_uint32_t axis_queries{ 0 };
++        std::atomic_uint32_t nonzero_results{ 0 };
++        std::atomic<void*> last_controller{ nullptr };
++    };
++
++    std::array<SlotActivity, max_num_players_supported> dbg_slots;
++    std::atomic_uint32_t dbg_frame{ 0 };
++
++    void dbg_note_query(int controller_num, bool is_axis, bool nonzero, void* used_ptr) {
++        if (controller_num < 0 || controller_num >= (int)dbg_slots.size()) {
++            return;
++        }
++        SlotActivity &slot = dbg_slots[(size_t)controller_num];
++        if (is_axis) {
++            slot.axis_queries++;
++        }
++        else {
++            slot.button_queries++;
++        }
++        if (nonzero) {
++            slot.nonzero_results++;
++        }
++        if (used_ptr != nullptr) {
++            slot.last_controller.store(used_ptr);
++        }
++    }
++}
++
++void recompinput::dbg_log(const char* fmt, ...) {
++    std::lock_guard lock{ dbg_mutex };
++    va_list args;
++
++    va_start(args, fmt);
++    vfprintf(stdout, fmt, args);
++    va_end(args);
++    fflush(stdout);
++
++    FILE* f = dbg_file();
++    if (f != nullptr) {
++        va_start(args, fmt);
++        vfprintf(f, fmt, args);
++        va_end(args);
++        fflush(f);
++    }
++}
++
++/* Game-thread safe: one relaxed atomic increment and one byte store. No
++ * locks, no allocation, no stdio - see the constraint note in the header. */
++void recompinput::dbg_log_putc(char c) {
++    size_t pos = dbg_ring_write.fetch_add(1, std::memory_order_relaxed);
++    dbg_ring[pos & (dbg_ring_size - 1)] = c;
++}
++
++void recompinput::dbg_start_logging() {
++    static bool started = false;
++    if (started) {
++        return;
++    }
++    started = true;
++
++    std::thread logger{ [] {
++        /* Give the rest of startup (SDL, player state, RT64) time to come up
++         * before touching any shared input state. */
++        std::this_thread::sleep_for(std::chrono::seconds(3));
++
++        uint32_t tick = 0;
++        for (;;) {
++            /* Drain whatever the game thread has pushed. */
++            {
++                std::lock_guard lock{ dbg_mutex };
++                size_t write_pos = dbg_ring_write.load(std::memory_order_relaxed);
++                if (write_pos != dbg_ring_read) {
++                    FILE* f = dbg_file();
++                    if (f == nullptr) {
++                        dbg_ring_read = write_pos;
++                    }
++                    else {
++                        // If the producer lapped us, skip the lost span.
++                        if (write_pos - dbg_ring_read > dbg_ring_size) {
++                            dbg_ring_read = write_pos - dbg_ring_size;
++                            fputs("\n[dbglog] ...ring buffer overran, output lost...\n", f);
++                        }
++                        while (dbg_ring_read != write_pos) {
++                            fputc(dbg_ring[dbg_ring_read & (dbg_ring_size - 1)], f);
++                            dbg_ring_read++;
++                        }
++                        fflush(f);
++                    }
++                }
++            }
++
++            /* Periodic input-state snapshot, roughly every 2 seconds. */
++            if ((tick % 20) == 0) {
++                bool single_player = recompinput::players::is_single_player_mode();
++                size_t assigned = recompinput::players::get_number_of_assigned_players();
++                size_t detected = recompinput::get_all_detected_controllers().size();
++
++                recompinput::dbg_log("[snap] t=%u single_player=%d assigned_players=%zu detected_controllers=%zu\n",
++                    tick, (int)single_player, assigned, detected);
++
++                /* Only the first few slots matter - max_num_players_supported
++                 * is 128, which would be pure spam. */
++                for (size_t i = 0; i < 4; i++) {
++                    void* assigned_ptr = nullptr;
++                    if (recompinput::players::get_player_is_assigned((int)i)) {
++                        assigned_ptr = (void*)recompinput::players::get_player((int)i).controller;
++                    }
++                    uint32_t btn_q = dbg_slots[i].button_queries.exchange(0);
++                    uint32_t axis_q = dbg_slots[i].axis_queries.exchange(0);
++                    uint32_t nonzero = dbg_slots[i].nonzero_results.exchange(0);
++                    recompinput::dbg_log("[snap]   slot %zu: assigned_ptr=%p btn_q=%u axis_q=%u nonzero=%u last_used_ptr=%p\n",
++                        i, assigned_ptr, btn_q, axis_q, nonzero, dbg_slots[i].last_controller.load());
++                }
++            }
++
++            tick++;
++            std::this_thread::sleep_for(std::chrono::milliseconds(100));
++        }
++    } };
++
++    /* Must detach: this thread runs forever, so leaving it joinable would
++     * make its destructor call std::terminate() at process exit, which
++     * surfaces as the same 0xC0000409 fastfail we are trying to debug. */
++    logger.detach();
++}
++
+ static struct {
+     const Uint8* keys = nullptr;
+     SDL_Keymod keymod = SDL_Keymod::KMOD_NONE;
+@@ -66,6 +253,11 @@ void recompinput::poll_inputs() {
+         InputState.mouse_delta = InputState.pending_mouse_delta;
+         InputState.pending_mouse_delta = { 0.0f, 0.0f };
+     }
++
++    /* No debug logging here on purpose: poll_inputs runs on the recompiled
++     * game's small stack. The snapshot is emitted from the logger thread
++     * instead - see dbg_start_logging(). */
++    dbg_frame.fetch_add(1, std::memory_order_relaxed);
+ }
+ 
+ void recompinput::set_rumble(int controller_num, bool on) {
+@@ -138,21 +330,28 @@ bool controller_button_state(int controller_num, int32_t input_id) {
+     if (input_id >= 0 && input_id < SDL_GameControllerButton::SDL_CONTROLLER_BUTTON_MAX) {
+         SDL_GameControllerButton button = (SDL_GameControllerButton)input_id;
+         bool ret = false;
++        bool took_single_player_branch = false;
++        void* used_controller_ptr = nullptr;
+         {
+             std::lock_guard lock{ InputState.controllers_mutex };
+             if (recompinput::players::is_single_player_mode()) {
++                took_single_player_branch = true;
+                 for (const auto &controller : InputState.detected_controllers) {
+                     ret |= SDL_GameControllerGetButton(controller, button);
+                 }
+             }
+             else {
+                 auto &player = recompinput::players::get_player(controller_num);
++                used_controller_ptr = (void*)player.controller;
+                 if (player.controller != nullptr) {
+                     ret |= SDL_GameControllerGetButton(player.controller, button);
+                 }
+             }
+         }
+ 
++        (void)took_single_player_branch;
++        dbg_note_query(controller_num, false, ret, used_controller_ptr);
++
+         return ret;
+     }
+     return false;
+@@ -165,6 +364,7 @@ float controller_axis_state(int controller_num, int32_t input_id, bool allow_sup
+         SDL_GameControllerAxis axis = (SDL_GameControllerAxis)(abs(input_id) - 1);
+         bool negative_range = input_id < 0;
+         float ret = 0.0f;
++        void* dbg_used_ptr = nullptr;
+ 
+         {
+             auto gather_axis_state = [&](SDL_GameController* controller) {
+@@ -193,12 +393,15 @@ float controller_axis_state(int controller_num, int32_t input_id, bool allow_sup
+             }
+             else {
+                 auto &player = recompinput::players::get_player(controller_num);
++                dbg_used_ptr = (void*)player.controller;
+                 if (player.controller != nullptr) {
+                     ret = gather_axis_state(player.controller);
+                 }
+             }
+         }
+ 
++        dbg_note_query(controller_num, true, fabsf(ret) > 0.15f, dbg_used_ptr);
++
+         return std::clamp(ret, 0.0f, 1.0f);
+     }
+     return false;
+@@ -388,6 +591,11 @@ SDL_GameController *recompinput::get_controller_from_joystick_id(SDL_JoystickID
+     return nullptr;
+ }
+ 
++std::vector<SDL_GameController*> recompinput::get_all_detected_controllers() {
++    std::lock_guard lock{ InputState.controllers_mutex };
++    return InputState.detected_controllers;
++}
++
+ void recompinput::add_controller_state(SDL_JoystickID joystick_id, SDL_GameController* controller) {
+     std::lock_guard lock{ InputState.controllers_mutex };
+     ControllerState& state = InputState.controller_states[SDL_JoystickInstanceID(SDL_GameControllerGetJoystick(controller))];
+diff --git a/recompinput/src/players.cpp b/recompinput/src/players.cpp
+index 08cb3f3..015cc3a 100644
+--- a/recompinput/src/players.cpp
++++ b/recompinput/src/players.cpp
+@@ -1,13 +1,27 @@
++#include <cstdio>
+ #include "recompinput/recompinput.h"
+ #include "recompinput/players.h"
+ #include "recompinput/profiles.h"
+ #include "recompinput/input_events.h"
++#include "recompinput/input_state.h"
+ #include "ultramodern/ultramodern.hpp"
+ #include "composites/ui_assign_players_modal.h"
+ #include "config/ui_config_page_controls.h"
+ 
+ namespace recompinput {
+ 
++/* Set once the player has committed an assignment through the Assign Players
++ * UI. While it is set, auto_assign_first_n_controllers() leaves the assignment
++ * completely alone: a deliberate choice by the player outranks anything the
++ * game infers from how many pads happen to be enumerated.
++ *
++ * Without this, a game that auto-assigns on every map load fights the user.
++ * The concrete symptom was a wireless pad switched off mid-session coming back
++ * to life on the next area transition - it is still enumerated by SDL while
++ * powered down, so the auto-assign re-bound and effectively re-opened it,
++ * undoing the player's own choice. */
++static bool manual_assignment_active = false;
++
+ void Player::button_pressed() {
+     last_button_press_timestamp = ultramodern::time_since_start();
+ }
+@@ -113,6 +127,163 @@ bool players::has_enough_players_assigned() {
+     return PlayerState.players.get_count() >= PlayerState.min_players;
+ }
+ 
++bool players::is_manually_assigned() {
++    return manual_assignment_active;
++}
++
++void players::clear_manual_assignment() {
++    manual_assignment_active = false;
++}
++
++/* Controllers whose player left a running splitscreen session (DK64 fork) - see
++ * players::bench_player. Compared by pointer, which is what PlayerArray stores. */
++static std::vector<SDL_GameController*> benched_controllers;
++
++static bool controller_is_benched(SDL_GameController* controller) {
++    for (SDL_GameController* c : benched_controllers) {
++        if (c == controller) {
++            return true;
++        }
++    }
++    return false;
++}
++
++size_t players::get_effective_player_count() {
++    /* What the host is actually set up to drive: the player's own assignment if
++     * they made one, otherwise however many controllers are plugged in - less any
++     * whose player has left the session (bench_player). */
++    if (manual_assignment_active) {
++        return players::get_number_of_assigned_players();
++    }
++    size_t count = 0;
++    for (SDL_GameController* c : get_all_detected_controllers()) {
++        if (!controller_is_benched(c)) {
++            count++;
++        }
++    }
++    return count;
++}
++
++bool players::bench_player(int player_index) {
++    if (!PlayerState.players.player_is_assigned(player_index)) {
++        return false;
++    }
++    const size_t count = PlayerState.players.get_count();
++    SDL_GameController* controller = PlayerState.players[player_index].controller;
++    if (controller != nullptr && !controller_is_benched(controller)) {
++        benched_controllers.push_back(controller);
++    }
++
++    /* Remove the slot now so the change holds even under a manual assignment
++     * (which auto_assign_first_n_controllers never rebuilds). Later slots shift
++     * down one and take their own input profiles with them. */
++    PlayerArray remaining{};
++    for (size_t i = 0; i < count; i++) {
++        if ((int)i == player_index) {
++            continue;
++        }
++        const Player& p = PlayerState.players[i];
++        size_t dst = remaining.get_count();
++        int controller_profile = profiles::get_input_profile_for_player((int)i, InputDevice::Controller);
++        int keyboard_profile = profiles::get_input_profile_for_player((int)i, InputDevice::Keyboard);
++        if (p.controller != nullptr) {
++            remaining.add_controller_player(p.controller);
++        } else if (p.keyboard_enabled) {
++            remaining.add_keyboard_player();
++        } else {
++            continue;
++        }
++        profiles::set_input_profile_for_player((int)dst, controller_profile, InputDevice::Controller);
++        profiles::set_input_profile_for_player((int)dst, keyboard_profile, InputDevice::Keyboard);
++    }
++    PlayerState.players = remaining;
++    recompinput::dbg_log("[players] bench_player(%d): controller ptr=%p benched, %zu player(s) remain, %zu benched\n",
++        player_index, (void*)controller, PlayerState.players.get_count(), benched_controllers.size());
++    return true;
++}
++
++void players::clear_benched_players() {
++    if (!benched_controllers.empty()) {
++        recompinput::dbg_log("[players] clear_benched_players: %zu controller(s) back in play\n", benched_controllers.size());
++    }
++    benched_controllers.clear();
++}
++
++size_t players::get_benched_player_count() {
++    return benched_controllers.size();
++}
++
++void players::auto_assign_first_n_controllers(size_t count) {
++    /* A committed manual assignment wins - see manual_assignment_active. */
++    if (manual_assignment_active) {
++        return;
++    }
++    /* Single-player mode merges EVERY connected controller into player 1. That is
++     * the right default, but not once someone has left the session: their
++     * controller must stop driving anything. Then even one player gets a normal
++     * one-slot assignment, from the controllers that are still in play. */
++    if (count <= 1 && benched_controllers.empty()) {
++        set_single_player_mode(true);
++        return;
++    }
++    if (count < 1) {
++        count = 1;
++    }
++
++    set_single_player_mode(false);
++
++    PlayerState.players = PlayerArray{};
++    std::vector<SDL_GameController*> controllers = get_all_detected_controllers();
++    recompinput::dbg_log( "[players] auto_assign_first_n_controllers(%zu): detected %zu controllers, %zu benched:\n", count, controllers.size(), benched_controllers.size());
++    for (size_t i = 0; i < controllers.size(); i++) {
++        SDL_Joystick* joy = controllers[i] ? SDL_GameControllerGetJoystick(controllers[i]) : nullptr;
++        recompinput::dbg_log( "  [%zu] ptr=%p joystick_instance_id=%d name=%s%s\n", i, (void*)controllers[i],
++            joy ? SDL_JoystickInstanceID(joy) : -1, controllers[i] ? SDL_GameControllerName(controllers[i]) : "null",
++            controller_is_benched(controllers[i]) ? " (benched)" : "");
++    }
++    for (size_t i = 0; i < controllers.size() && PlayerState.players.get_count() < count; i++) {
++        if (controller_is_benched(controllers[i])) {
++            continue;
++        }
++        PlayerState.players.add_controller_player(controllers[i]);
++    }
++
++    /* Setting PlayerState.players alone isn't enough - the actual N64 button
++     * mapping lookup (profiles::get_n64_input, called every frame from
++     * osContGetReadData) reads a completely separate table
++     * (players_input_profile_indices), so each slot needs a profile index too
++     * or it reads no bindings at all.
++     *
++     * Give every slot the SINGLE-PLAYER controller profile rather than the
++     * per-device profile that commit_player_assignment uses. A per-device
++     * profile only exists once that device has been configured through the
++     * Assign Players UI; on a fresh config the saved controllers list is
++     * empty, so get_controller_profile_index_from_sdl_controller returns an
++     * index past the end of input_profiles. get_n64_input indexes
++     * input_profiles[profile_index] directly (profiles.cpp:384, :395) with no
++     * bounds check, so those slots read unbound garbage: the controller is
++     * polled every frame but never reports a single input. That was the exact
++     * symptom - correct controller pointer per slot, zero input from either.
++     * Sharing one layout across players is also the behaviour you want for
++     * local splitscreen. */
++    int shared_controller_profile = profiles::get_sp_controller_profile_index();
++    for (size_t i = 0; i < players::get_number_of_assigned_players(); i++) {
++        Player &player = PlayerState.players[i];
++        if (player.controller != nullptr) {
++            profiles::set_input_profile_for_player((int)i, shared_controller_profile, InputDevice::Controller);
++            /* Disable the keyboard half for controller players. It defaults to
++             * 0 (the keyboard SP profile) for every slot, which would make one
++             * keyboard press drive every Kong at once. get_n64_input skips
++             * negative profile indices. */
++            profiles::set_input_profile_for_player((int)i, -1, InputDevice::Keyboard);
++        }
++        recompinput::dbg_log("[players] slot %zu: controller ptr=%p profile=%d\n",
++            i, (void*)player.controller, shared_controller_profile);
++    }
++    recompinput::dbg_log( "[players] single_player_mode is now %d, assigned_players=%zu\n",
++        (int)is_single_player_mode(), players::get_number_of_assigned_players());
++}
++
+ InputDevice players::get_player_input_device(int player_index, bool temp_player) {
+     auto player_array = PlayerState.get_player_array(temp_player);
+     if (!player_array.player_is_assigned(player_index)) {
+@@ -152,6 +323,9 @@ void playerassignment::stop_and_close_modal() {
+ void playerassignment::commit_player_assignment() {
+     stop_and_close_modal();
+ 
++    /* From here on the assignment is the player's, not ours. */
++    manual_assignment_active = true;
++
+     PlayerState.players = PlayerState.temp_players;
+     for (int i = 0; i < players::get_number_of_assigned_players(); i++) {
+         Player &player = PlayerState.players[i];

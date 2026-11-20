@@ -76,3 +76,4 @@ osEepromProbe_recomp = 0x8F000148;
 osCreateThread_recomp = 0x8F00014C;
 osStartThread_recomp = 0x8F000150;
 recomp_run_ui_callbacks = 0x8F000154;
+recomp_splitscreen_leave = 0x8F000158;

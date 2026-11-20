@@ -16,6 +16,12 @@ Mtx identity_fixed_mtx = {{
         0x00000000, 0x00000000,
     }
 }};
+/* @recomp: needed by set_model_matrix_group below for the per-viewport
+ * interpolation tag stride; also declared further down at its original site. */
+extern u8 cc_player_index;
+/* @recomp: needed by the splitscreen fluid scissor in func_global_asm_8065FD88 below. */
+extern u8 cc_number_of_players;
+
 s32 cur_drawn_model_transform_id = 0;
 s32 cur_model_transform_id_offset = 0;
 u8 cur_drawn_model_is_map = FALSE;
@@ -67,6 +73,13 @@ Gfx *set_model_matrix_group(Gfx * dl, void *geo_list, u8 skip_rotation, u8 *push
             // Other models use a group ID determined by the transform ID offset.
             group_id = cur_drawn_model_transform_id + cur_model_transform_id_offset;
         // }
+        /* @recomp: Splitscreen - give each viewport its own interpolation
+         * identity, or every model drawn twice per frame under one tag makes
+         * RT64 interpolate between the two viewports' matrices. See
+         * MTXTAG_VIEWPORT_STRIDE in common_structs.h. cc_player_index is the
+         * render loop's current viewport and is 0 in single player, so this is
+         * a no-op there. */
+        group_id += (u32)cc_player_index * MTXTAG_VIEWPORT_STRIDE;
         if (skip_interpolation || cur_drawn_model_skip_interpolation) {
             // Skip interpolation if all interpolation is currently skipped or the transform was specified to be skipped.
             gEXMatrixGroupSkipAll(dl++, group_id, G_EX_PUSH, G_MTX_MODELVIEW, G_EX_EDIT_NONE);
@@ -1147,6 +1160,39 @@ RECOMP_PATCH Gfx* func_global_asm_8065FD88(Gfx* dl, u8 arg1, u8 arg2) {
     while (var_s0) {
         if ((var_s0->unk4C & 1) && (arg2 == D_global_asm_80748A90[var_s0->unk0->unk66].unk14[2])) {
             dl = func_global_asm_8065FEB8(dl, var_s0);
+            /* @recomp: Splitscreen - clip each fluid to the viewport being drawn, not to the
+             * first viewport's.
+             *
+             * Fluid processing is latched ONCE PER FRAME, not once per viewport:
+             * func_global_asm_8065F614 clears unk4C at frame start, and the unmatched
+             * func_global_asm_8065F678 skips any fluid whose unk4C & 1 is already set
+             * (RecompiledFuncs: 0x8065F710-0x8065F718) and sets it after processing
+             * (0x8065F904-0x8065F90C). So only the first viewport whose camera sees a fluid runs
+             * func_global_asm_8065F964, which writes unk40..unk46 - the union of the fluid's
+             * chunks' deload rectangles, in THAT viewport's screen space. 8065FEB8 then emits
+             * gDPSetScissor(unk40..46) for multi-chunk fluids (unk67 != 1) in every viewport.
+             * Player 2's water was clipped to wherever it sat on player 1's screen: turn player
+             * 1's camera and player 2's waterfalls and pools appear, crop or vanish. When player
+             * 1 stops seeing a fluid, viewport 2 becomes the first to process it and it looks
+             * right again - which is exactly "player 1's view changes the water".
+             *
+             * The rest of the latch is camera-independent and safe to share: 8065F678 passes the
+             * camera position only to 8065F964 (the rectangle) and 8062DBDC (the visibility
+             * test); the vertex updaters 80660D38 / 80660520 / 80660830 receive just the fluid
+             * and its buffer.
+             *
+             * Re-emitting the scissor afterwards (last one wins) uses the same rule
+             * determineChunkFix (patches_main.c) already applies to every chunk in splitscreen:
+             * the current viewport's own rectangle, unk270. cc_player_index is the render loop's
+             * current viewport here (func_global_asm_8062BF24 stores it before each
+             * func_global_asm_8062C29C). Single player keeps vanilla's deload clipping. */
+            if (cc_number_of_players >= 2) {
+                gDPSetScissor(dl++, G_SC_NON_INTERLACE,
+                    character_change_array[cc_player_index].unk270[0],
+                    character_change_array[cc_player_index].unk270[1],
+                    character_change_array[cc_player_index].unk270[2],
+                    character_change_array[cc_player_index].unk270[3]);
+            }
             // Tag Matrix
             cur_drawn_model_transform_id = MTXTAG_FLUIDS + i;
             i++;

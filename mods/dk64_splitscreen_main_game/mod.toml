@@ -1,0 +1,14 @@
+[manifest]
+id = "dk64_splitscreen_main_game"
+version = "1.0.0"
+display_name = "Main Game Splitscreen Multiplayer"
+description = "Enables local splitscreen multiplayer in the Main Game (Adventure Mode) based on unlocked Kong progression."
+authors = ["DK64 Recompiled Modding Team"]
+game_id = "dk64"
+minimum_recomp_version = "1.0.0"
+
+[inputs]
+elf_path = "build/mod.elf"
+mod_filename = "dk64_splitscreen_main_game"
+func_reference_syms_file = "../../DK64Syms/dump.toml"
+data_reference_syms_files = [ "../../DK64Syms/data_dump.toml" ]

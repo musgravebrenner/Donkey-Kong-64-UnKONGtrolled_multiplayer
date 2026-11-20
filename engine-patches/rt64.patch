@@ -1,0 +1,48 @@
+diff --git a/include/rt64_extended_gbi.h b/include/rt64_extended_gbi.h
+index d387090..0c2348f 100644
+--- a/include/rt64_extended_gbi.h
++++ b/include/rt64_extended_gbi.h
+@@ -86,6 +86,13 @@
+ #define G_EX_ORIGIN_LEFT            0x0
+ #define G_EX_ORIGIN_CENTER          0x200
+ #define G_EX_ORIGIN_RIGHT           0x400
++// DK64 splitscreen fork: a viewport set while this is the viewport alignment (gEXSetViewportAlign)
++// is one tile of a splitscreen layout. It is widened exactly as a full-width viewport would be -
++// x mapped linearly across the whole extended framebuffer, projection aspect-adjusted - even though
++// it does not span the framebuffer's width on its own. Values >= G_EX_ORIGIN_NONE apply no origin
++// offset (RDP::movedFromOrigin), so positioning is unchanged; only the two "is this viewport wide"
++// tests (framebuffer renderer, projection processor) read it.
++#define G_EX_ORIGIN_TILED           0x801
+ 
+ #define G_EX_NOPUSH                 0x0
+ #define G_EX_PUSH                   0x1
+diff --git a/src/render/rt64_framebuffer_renderer.cpp b/src/render/rt64_framebuffer_renderer.cpp
+index 9fae0d4..bc784e2 100644
+--- a/src/render/rt64_framebuffer_renderer.cpp
++++ b/src/render/rt64_framebuffer_renderer.cpp
+@@ -1491,6 +1491,10 @@ namespace RT64 {
+                 bool coversWholeWidth = !intersectionRect.isEmpty() && (intersectionRect.ulx <= fbPair.scissorRect.ulx) && (intersectionRect.lrx >= fbPair.scissorRect.lrx);
+                 bool horizontalRatio = !intersectionRect.isEmpty() && (intersectionRect.width(true, true) > intersectionRect.height(true, true));
+                 bool useWideViewport = (viewportOrigin == G_EX_ORIGIN_NONE) && coversWholeWidth && horizontalRatio;
++                // DK64 splitscreen fork: a tile of a splitscreen layout is widened like a full-width viewport.
++                if ((viewportOrigin == G_EX_ORIGIN_TILED) && !intersectionRect.isEmpty()) {
++                    useWideViewport = true;
++                }
+                 if (useWideViewport) {
+                     projInvRatioScale = 1.0f;
+                 }
+diff --git a/src/render/rt64_projection_processor.cpp b/src/render/rt64_projection_processor.cpp
+index e842dcc..93492bc 100644
+--- a/src/render/rt64_projection_processor.cpp
++++ b/src/render/rt64_projection_processor.cpp
+@@ -95,6 +95,10 @@ namespace RT64 {
+                     bool coversWholeWidth = (intersectionRect.ulx <= fbPair.scissorRect.ulx) && (intersectionRect.lrx >= fbPair.scissorRect.lrx);
+                     bool horizontalRatio = (intersectionRect.width(true, true) > intersectionRect.height(true, true));
+                     adjustAspectRatio = (viewportOrigin == G_EX_ORIGIN_NONE) && coversWholeWidth && horizontalRatio;
++                    // DK64 splitscreen fork: see G_EX_ORIGIN_TILED in rt64_extended_gbi.h.
++                    if (viewportOrigin == G_EX_ORIGIN_TILED) {
++                        adjustAspectRatio = true;
++                    }
+                 }
+             }
+  

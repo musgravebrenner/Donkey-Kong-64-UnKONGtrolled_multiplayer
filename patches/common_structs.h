@@ -77,6 +77,27 @@ typedef enum interpolationIDs {
     MTXTAG_PAUSE_MAIN_AREYOUSURE = 0x403010,
 } interpolationIDs;
 
+/* @recomp: Splitscreen - per-viewport stride for interpolation tags.
+ *
+ * An interpolation tag is how RT64 recognises "this is the same transform I saw
+ * last frame", so it can blend between the two. Every tag above identifies a
+ * transform by WHAT it is and nothing else - which is correct with one viewport,
+ * because each transform is submitted once per frame.
+ *
+ * With splitscreen every model is submitted once PER VIEWPORT, each time with a
+ * different modelview/projection matrix, all under the same tag. RT64 then sees
+ * one tag carrying two different transforms each frame and interpolates between
+ * them, so geometry visibly drifts back and forth between where player 1 sees it
+ * and where player 2 does. It shows up worst on large or distant objects - water,
+ * barrels, scenery - which is exactly what was reported.
+ *
+ * Adding cc_player_index * this stride gives each viewport its own tag space, so
+ * each one interpolates against its own previous frame. The whole existing tag
+ * space tops out just above MTXTAG_PAUSE_MAIN_AREYOUSURE (0x403010) plus small
+ * per-object offsets, so 0x1000000 cannot collide, and four viewports stay well
+ * inside 32 bits (max 0x3403010-ish). */
+#define MTXTAG_VIEWPORT_STRIDE 0x1000000
+
 typedef struct AnimationStateUnk0_0 {
     f32 unk0;
     u16 unk4;

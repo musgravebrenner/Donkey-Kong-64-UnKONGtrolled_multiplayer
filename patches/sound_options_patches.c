@@ -250,10 +250,29 @@ f32 recomp_apply_per_axis_deadzone(f32 value) {
     }
 }
 
-void recomp_analog_camera_get(f32 *x, f32 *y) {
+/* @recomp: Splitscreen - `player` is which player's right stick to read.
+ *
+ * The host bridge used to hardcode controller 0 (and said so in a TODO), so
+ * every Kong's analog camera followed player 1's stick and players 2..N could
+ * not turn their view at all. Everything below the bridge was already
+ * per-player: recompinput::get_right_analog takes a controller number and
+ * hands it to controller_axis_state, which honours the per-player controller
+ * binding once single-player merge mode is off.
+ *
+ * The caller must pass the index of the player who OWNS the camera. An earlier
+ * attempt passed cc_player_index, which was wrong and visibly so: the only
+ * caller is the camera ACTOR's update, and cc_player_index is only maintained
+ * during the player pass, so by the time actors tick it holds whichever player
+ * ticked last. Every camera therefore read the same stick - player 2's - and
+ * player 2's stick swung both views at once, in Kong Battle too. The camera
+ * already carries its owner in CaaD->unkFB, which the surrounding code uses to
+ * index D_global_asm_807FD610[] and character_change_array[] (see
+ * sound_options_patches.c:403 and :523, patches_interpolation.c:419), so that
+ * is the correct thing to pass. */
+void recomp_analog_camera_get(s32 player, f32 *x, f32 *y) {
     float input_x, input_y;
     s32 inverted_x, inverted_y;
-    recomp_get_right_analog_inputs(&input_x, &input_y);
+    recomp_get_right_analog_inputs(player, &input_x, &input_y);
     recomp_get_analog_inverted_axes(&inverted_x, &inverted_y);
     *x = recomp_apply_per_axis_deadzone(input_x) * (inverted_x ? 1.0f : -1.0f);
     *y = recomp_apply_per_axis_deadzone(input_y) * (inverted_y ? -1.0f : 1.0f);
@@ -423,7 +442,8 @@ RECOMP_PATCH void func_global_asm_8061D1FC(Actor* arg0) {
         arg0->distance_from_floor += ((CaaD->unkB8 - arg0->distance_from_floor) * 0.2);
     }
     if (analog_cam_enabled() && get_analog_allowed()) {
-        recomp_analog_camera_get(&dRStickX, &dRStickY);
+        /* @recomp: CaaD->unkFB is this camera's owning player index. */
+        recomp_analog_camera_get(CaaD->unkFB, &dRStickX, &dRStickY);
         dRStickX *= recomp_get_analog_cam_sensitivity() * -5.7f * getFrameDelta();
         dRStickY *= recomp_get_analog_cam_sensitivity() * 1.0f * getFrameDelta();
         if (CaaD->unkF3 != 2) {

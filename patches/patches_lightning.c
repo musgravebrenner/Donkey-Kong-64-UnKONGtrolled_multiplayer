@@ -497,3 +497,153 @@ RECOMP_PATCH void func_global_asm_806443E4(Prop_ScriptData *arg0, s16 arg1, s16 
         func_global_asm_80659670(var_v1->unk4 * intensity, var_v1->unk8 * intensity, var_v1->unkC * intensity, 0xE);
     }
 }
+
+/* ==========================================================================
+ * @recomp: Splitscreen - the bananaport sparkle must drive the player who is
+ * actually warping.
+ *
+ * func_global_asm_8069B3FC is the ACTOR_BANAPORTER behaviour. The warp itself
+ * is a player control state, func_global_asm_806DB670 (code_D78D0.c:2920),
+ * whose cases 2, 4, 5, 9 and 10 do NOT advance themselves - they sit waiting
+ * for this actor to increment control_state_progress for them. The actor did
+ * that on gPlayerPointer, which is written exactly once in the whole game
+ * (code_CC800.c:144, inside `if (i == 0)`) and is therefore always player 1.
+ *
+ * So in splitscreen a warp by anyone other than player 1 pumped player 1's
+ * state machine while the warping player's own machine stalled forever - the
+ * Kong vanished and the camera stayed on the pad.
+ *
+ * The actor has no owner reference of its own (its additional_actor_data is a
+ * single s16), so one is planted at spawn time. The two spawn sites are both
+ * inside the warping player's own control state (code_D78D0.c:2925 and :2979),
+ * where gCurrentPlayer is that player, and the splitscreen mod's spawnActor
+ * replacement stores it into the actor's unk11C - the Actor parent pointer,
+ * which nothing in code_9DD70.c ever touches for this actor.
+ *
+ * unk11C is a safe slot to key on because every actor allocation is zeroed:
+ * func_global_asm_80678050 mallocs the actor and immediately calls
+ * func_global_asm_80611690 (heap.c:346-355), which zeroes the whole block. So
+ * unk11C is NULL unless something set it, and the NULL fallback below keeps
+ * single player and Kong Battle bit-identical to vanilla.
+ *
+ * Body reproduced verbatim from code_9DD70.c:416-492; the only change is
+ * resolving `owner` once at the top and using it in place of gPlayerPointer.
+ * ========================================================================== */
+
+typedef struct {
+    s16 unk0; // y rotation
+} AAD_8069B3FC_ss;
+
+extern void playActorAnimation(Actor *, s32);
+extern void getBonePosition(Actor *, s32, f32 *, f32 *, f32 *);
+extern void deleteActor(Actor *);
+extern void renderActor(Actor *, s32);
+extern void func_global_asm_8071498C(void (*)(void));
+extern void func_global_asm_80717D4C(void);
+extern void func_global_asm_807149B8(s32);
+extern void func_global_asm_80714950(s32);
+extern void func_global_asm_80714C08(void *, f32, Actor *, s32, s32);
+extern void func_global_asm_80602B60(s32 arg0, u8 arg1);
+extern u8 D_global_asm_8071FC58;
+extern u8 D_global_asm_8071FC8C;
+extern u8 D_global_asm_8071FCC0;
+
+RECOMP_PATCH void func_global_asm_8069B3FC(void) {
+    AAD_8069B3FC_ss *aaD;
+    s32 j, i;
+    f32 x, y, z;
+    PlayerAdditionalActorData *PaaD;
+    void *sprite;
+    Actor *owner;
+
+    aaD = gCurrentActorPointer->additional_actor_data;
+
+    /* The only change from vanilla: prefer the owner planted at spawn. */
+    owner = gCurrentActorPointer->unk11C;
+    if (owner == NULL) {
+        owner = gPlayerPointer;
+    }
+
+    PaaD = owner->PaaD;
+    if (ACTOR_UNINITIALIZED(gCurrentActorPointer)) {
+        gCurrentActorPointer->noclip_byte = 1;
+        gCurrentActorPointer->object_properties_bitfield |= 0x400;
+        playActorAnimation(gCurrentActorPointer, 0x298);
+        aaD->unk0 = 0;
+        playSong(MUSIC_59_GENERIC_TWINKLY_SOUNDS, 1.0f);
+        /* @recomp: TEMPORARY - proves this replacement is what the actor
+         * behaviour table actually dispatches for ACTOR_BANAPORTER. */
+        recomp_printf("[bp] init: owner=%d actor=%d\n",
+            (int)(gCurrentActorPointer->unk11C != 0), (int)gCurrentActorPointer->unk58);
+    } else {
+        getBonePosition(gCurrentActorPointer, 1, &x, &y, &z);
+        PaaD->unk210 = x;
+        PaaD->unk214 = y;
+        PaaD->unk218 = z;
+        if (gCurrentActorPointer->control_state_progress < 4) {
+            for (i = 2; i < 3; i++) {
+                for (j = 0; j < 2; j++) {
+                    func_global_asm_8071498C(func_global_asm_80717D4C);
+                    func_global_asm_807149B8(1);
+                    func_global_asm_80714950((RandClamp(10000) % 120) + 0x50);
+                    switch (RandClamp(10000) % 3) {
+                        case 0:
+                            sprite = &D_global_asm_8071FC58;
+                            break;
+                        case 1:
+                            sprite = &D_global_asm_8071FC8C;
+                            break;
+                        case 2:
+                            sprite = &D_global_asm_8071FCC0;
+                            break;
+                    }
+                    func_global_asm_80714C08(sprite, 0.6f, gCurrentActorPointer, i, 0);
+                }
+            }
+        }
+        switch (gCurrentActorPointer->control_state_progress) {
+            case 0:
+                aaD->unk0 += 0x1E;
+                break;
+            case 1:
+                /* @recomp: TEMPORARY - the case that hands the warp back to the
+                 * player. actor_prog was observed stuck at 0, so reaching this
+                 * at all is the open question. */
+                recomp_printf("[bp] case1: pumping owner, owner_prog=%d\n",
+                    (int)owner->control_state_progress);
+                owner->control_state_progress++;
+                gCurrentActorPointer->control_state_progress++;
+                break;
+            case 2:
+                aaD->unk0 -= 0x2A;
+                if (aaD->unk0 < 0) {
+                    aaD->unk0 = 0;
+                }
+                break;
+            case 3:
+                aaD->unk0 -= 0x2A;
+                if (aaD->unk0 < 0) {
+                    aaD->unk0 = 0;
+                }
+                owner->control_state_progress++;
+                gCurrentActorPointer->object_properties_bitfield &= 0xFFFF7FFF;
+                gCurrentActorPointer->shadow_opacity = 0xFF;
+                gCurrentActorPointer->control_state_progress++;
+                break;
+            case 4:
+                aaD->unk0 -= 0x2A;
+                if (aaD->unk0 < 0) {
+                    aaD->unk0 = 0;
+                }
+                gCurrentActorPointer->shadow_opacity -= 0x28;
+                if (gCurrentActorPointer->shadow_opacity < 0x28) {
+                    owner->control_state_progress++;
+                    func_global_asm_80602B60(0x3B, 0);
+                    deleteActor(gCurrentActorPointer);
+                }
+                break;
+        }
+    }
+    gCurrentActorPointer->y_rotation += aaD->unk0;
+    renderActor(gCurrentActorPointer, 0);
+}

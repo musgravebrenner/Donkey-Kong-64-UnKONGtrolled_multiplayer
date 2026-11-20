@@ -143,6 +143,20 @@ ultramodern::gfx_callbacks_t::gfx_data_t create_gfx() {
     SDL_SetHint(SDL_HINT_JOYSTICK_HIDAPI_PS5_RUMBLE, "1");
     SDL_SetHint(SDL_HINT_MOUSE_FOCUS_CLICKTHROUGH, "1");
     SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
+    /* Let SDL drive Steam Controllers directly. This hint defaults to "0"
+     * (SDL_hints.h), so without it SDL never loads its HIDAPI driver for them
+     * and a Steam Controller is not enumerated as a game controller at all -
+     * it simply does not appear, which matters much more now that the player
+     * count is derived from how many controllers are detected.
+     *
+     * Caveat worth knowing: when the game is launched THROUGH Steam, Steam
+     * Input already presents the pad as a virtual Xbox controller. With this
+     * hint on, the same physical device can then be seen twice - once via Steam
+     * Input and once via HIDAPI - which would inflate the detected-controller
+     * count. If that turns out to happen, the fix is to gate this on Steam not
+     * running (SteamAPI / the SteamTenfoot env vars) rather than to drop it,
+     * since without it the pad is unusable outside Steam. */
+    SDL_SetHint(SDL_HINT_JOYSTICK_HIDAPI_STEAM, "1");
 
     if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMECONTROLLER | SDL_INIT_JOYSTICK | SDL_INIT_HAPTIC) > 0) {
         exit_error("Failed to initialize SDL2: %s\n", SDL_GetError());
@@ -677,7 +691,181 @@ void on_launcher_init(recompui::LauncherMenu *menu) {
     dk64::launcher_animation_setup(menu);
 }
 
+// Not referenced by any patch, so it doesn't appear in the generated
+// RecompiledPatches/funcs.h forward declarations (only mods import it).
+extern "C" void recomp_set_splitscreen_player_count(uint8_t* rdram, recomp_context* ctx);
+extern "C" void recomp_get_connected_controller_count(uint8_t* rdram, recomp_context* ctx);
+extern "C" void recomp_get_effective_player_count(uint8_t* rdram, recomp_context* ctx);
+// Splitscreen "leave the session" exports (recomp_api.cpp). recomp_splitscreen_leave is
+// called by the patches (syms.ld); the other three only by the mod.
+extern "C" void recomp_splitscreen_leave(uint8_t* rdram, recomp_context* ctx);
+extern "C" void recomp_splitscreen_left_pending(uint8_t* rdram, recomp_context* ctx);
+extern "C" void recomp_splitscreen_take_left_slot(uint8_t* rdram, recomp_context* ctx);
+extern "C" void recomp_splitscreen_clear_left(uint8_t* rdram, recomp_context* ctx);
+
 #define REGISTER_FUNC(name) recomp::overlays::register_base_export(#name, name)
+
+#ifdef _WIN32
+/* TEMPORARY splitscreen-debugging scaffolding (remove before release): crash recorder.
+ *
+ * Two play-test crashes on 2026-11-01 (06:06 and 07:37) were both EXCEPTION_ACCESS_VIOLATION in
+ * VCRUNTIME140.dll at offset 0x10e4b - the C runtime's memcpy - per Windows Error Reporting, which
+ * names neither the caller nor the address. Recompiled code reaches host memcpy through the
+ * runtime's copies (memcpy_recomp, DMA), and a bad N64 pointer there becomes a host access
+ * violation rather than the harmless garbage read real hardware would do. This records what is
+ * needed to find the N64 function responsible: the faulting address and module+offset, the
+ * address the access touched, the integer argument registers (memcpy is dst=RCX, src=RDX,
+ * len=R8), and the call stack as module+offset frames. Resolve the frames to names with
+ * mods/dk64_splitscreen_main_game/tools/ss_crash.py, which reads build-cmake/DK64Recompiled.map
+ * (/MAP, CMakeLists.txt).
+ *
+ * Constraints, all from this fork's history: the fault can be on the recompiled game thread,
+ * whose stack is small (stdio there has overrun it before - see dbg_start_logging), so the
+ * handler formats into a static buffer by hand and writes with WriteFile to a handle opened here
+ * on the main thread; it does not go through the logger thread, which may never run again. It
+ * only observes: it returns EXCEPTION_CONTINUE_SEARCH, so behaviour is unchanged, and it records
+ * at most four access violations per session (first-chance ones that something handles would
+ * otherwise flood it). Output: %LOCALAPPDATA%\DK64Recompiled\dk64_crash.log, appended with a
+ * header per session. */
+static HANDLE dk64_crash_file = INVALID_HANDLE_VALUE;
+static volatile LONG dk64_crash_count = 0;
+static char dk64_crash_buf[512];
+
+static size_t dk64_crash_hex(char* out, unsigned long long v) {
+    static const char digits[] = "0123456789ABCDEF";
+    char tmp[16];
+    size_t n = 0;
+    do {
+        tmp[n++] = digits[v & 0xF];
+        v >>= 4;
+    } while (v != 0 && n < 16);
+    for (size_t i = 0; i < n; i++) {
+        out[i] = tmp[n - 1 - i];
+    }
+    return n;
+}
+
+static size_t dk64_crash_str(char* out, const char* s) {
+    size_t n = 0;
+    while (s[n] != '\0') {
+        out[n] = s[n];
+        n++;
+    }
+    return n;
+}
+
+/* "name+0xOFF" for an address: the module's file name (no directory) and the offset into it. */
+static size_t dk64_crash_where(char* out, const void* addr) {
+    HMODULE mod = nullptr;
+    size_t n = 0;
+    if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            (LPCSTR)addr, &mod) && mod != nullptr) {
+        char path[MAX_PATH];
+        DWORD len = GetModuleFileNameA(mod, path, MAX_PATH);
+        const char* name = path;
+        for (DWORD i = 0; i < len; i++) {
+            if (path[i] == '\\' || path[i] == '/') {
+                name = &path[i + 1];
+            }
+        }
+        n += dk64_crash_str(out + n, name);
+        n += dk64_crash_str(out + n, "+0x");
+        n += dk64_crash_hex(out + n, (unsigned long long)((const char*)addr - (const char*)mod));
+    } else {
+        n += dk64_crash_str(out + n, "?+0x");
+        n += dk64_crash_hex(out + n, (unsigned long long)addr);
+    }
+    return n;
+}
+
+static void dk64_crash_write(size_t n) {
+    DWORD written;
+    if (dk64_crash_file != INVALID_HANDLE_VALUE) {
+        WriteFile(dk64_crash_file, dk64_crash_buf, (DWORD)n, &written, nullptr);
+    }
+}
+
+static LONG CALLBACK dk64_crash_veh(PEXCEPTION_POINTERS ep) {
+    if (ep->ExceptionRecord->ExceptionCode != EXCEPTION_ACCESS_VIOLATION) {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    if (InterlockedIncrement(&dk64_crash_count) > 4) {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    const CONTEXT* c = ep->ContextRecord;
+    size_t n = 0;
+
+    n += dk64_crash_str(dk64_crash_buf + n, "AV thread=0x");
+    n += dk64_crash_hex(dk64_crash_buf + n, GetCurrentThreadId());
+    n += dk64_crash_str(dk64_crash_buf + n, " at ");
+    n += dk64_crash_where(dk64_crash_buf + n, ep->ExceptionRecord->ExceptionAddress);
+    if (ep->ExceptionRecord->NumberParameters >= 2) {
+        n += dk64_crash_str(dk64_crash_buf + n,
+            ep->ExceptionRecord->ExceptionInformation[0] == 1 ? " write=0x" : " read=0x");
+        n += dk64_crash_hex(dk64_crash_buf + n, ep->ExceptionRecord->ExceptionInformation[1]);
+    }
+    n += dk64_crash_str(dk64_crash_buf + n, "\r\n  rcx=0x");
+    n += dk64_crash_hex(dk64_crash_buf + n, c->Rcx);
+    n += dk64_crash_str(dk64_crash_buf + n, " rdx=0x");
+    n += dk64_crash_hex(dk64_crash_buf + n, c->Rdx);
+    n += dk64_crash_str(dk64_crash_buf + n, " r8=0x");
+    n += dk64_crash_hex(dk64_crash_buf + n, c->R8);
+    n += dk64_crash_str(dk64_crash_buf + n, " r9=0x");
+    n += dk64_crash_hex(dk64_crash_buf + n, c->R9);
+    n += dk64_crash_str(dk64_crash_buf + n, " rsp=0x");
+    n += dk64_crash_hex(dk64_crash_buf + n, c->Rsp);
+    n += dk64_crash_str(dk64_crash_buf + n, "\r\n");
+    dk64_crash_write(n);
+
+    /* The handler runs on the faulting thread; on x64 the unwinder walks through the exception
+     * dispatcher back into the faulting frames, so these include the caller of memcpy. */
+    void* frames[40];
+    USHORT count = RtlCaptureStackBackTrace(0, 40, frames, nullptr);
+    for (USHORT i = 0; i < count; i++) {
+        n = 0;
+        n += dk64_crash_str(dk64_crash_buf + n, "  #");
+        n += dk64_crash_hex(dk64_crash_buf + n, i);
+        n += dk64_crash_str(dk64_crash_buf + n, " ");
+        n += dk64_crash_where(dk64_crash_buf + n, frames[i]);
+        n += dk64_crash_str(dk64_crash_buf + n, "\r\n");
+        dk64_crash_write(n);
+    }
+    FlushFileBuffers(dk64_crash_file);
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
+static void dk64_crash_recorder_install() {
+    char path[MAX_PATH];
+    DWORD len = GetEnvironmentVariableA("LOCALAPPDATA", path, MAX_PATH);
+    if (len == 0 || len + 40 >= MAX_PATH) {
+        return;
+    }
+    lstrcatA(path, "\\DK64Recompiled\\dk64_crash.log");
+    dk64_crash_file = CreateFileA(path, FILE_APPEND_DATA, FILE_SHARE_READ, nullptr, OPEN_ALWAYS,
+        FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (dk64_crash_file == INVALID_HANDLE_VALUE) {
+        return;
+    }
+    SYSTEMTIME t;
+    GetLocalTime(&t);
+    size_t n = 0;
+    n += dk64_crash_str(dk64_crash_buf + n, "=== session start (hex) ");
+    n += dk64_crash_hex(dk64_crash_buf + n, t.wYear);
+    n += dk64_crash_str(dk64_crash_buf + n, "-");
+    n += dk64_crash_hex(dk64_crash_buf + n, t.wMonth);
+    n += dk64_crash_str(dk64_crash_buf + n, "-");
+    n += dk64_crash_hex(dk64_crash_buf + n, t.wDay);
+    n += dk64_crash_str(dk64_crash_buf + n, " ");
+    n += dk64_crash_hex(dk64_crash_buf + n, t.wHour);
+    n += dk64_crash_str(dk64_crash_buf + n, ":");
+    n += dk64_crash_hex(dk64_crash_buf + n, t.wMinute);
+    n += dk64_crash_str(dk64_crash_buf + n, " exe base=0x");
+    n += dk64_crash_hex(dk64_crash_buf + n, (unsigned long long)GetModuleHandleA(nullptr));
+    n += dk64_crash_str(dk64_crash_buf + n, "\r\n");
+    dk64_crash_write(n);
+    AddVectoredExceptionHandler(1, dk64_crash_veh);
+}
+#endif
 
 int main(int argc, char** argv) {
     (void)argc;
@@ -720,6 +908,15 @@ int main(int argc, char** argv) {
             break;
         }
     }
+
+    /* TEMPORARY splitscreen-debugging scaffolding (remove before release).
+     * Starts the logger thread that owns all debug-log file I/O. It must be
+     * started here, from the main thread, because the game thread's stack is
+     * too small to do stdio safely. */
+    recompinput::dbg_start_logging();
+#ifdef _WIN32
+    dk64_crash_recorder_install();
+#endif
 
     // Set up console output to accept UTF-8 on windows
     SetConsoleOutputCP(CP_UTF8);
@@ -766,7 +963,20 @@ int main(int argc, char** argv) {
     // Source controller mappings file
     std::u8string controller_db_path = (recompui::file::get_program_path() / "recompcontrollerdb.txt").u8string();
     if (SDL_GameControllerAddMappingsFromFile(reinterpret_cast<const char *>(controller_db_path.c_str())) < 0) {
-        fprintf(stderr, "Failed to load controller mappings: %s\n", SDL_GetError());
+        /* This file is not shipped in the repo, so this branch is taken on every
+         * launch and only SDL's built-in mappings are available. Those cover the
+         * common pads (Xbox, DualSense/DualShock, Switch Pro) but not the long
+         * tail, so an unusual controller can fail to be enumerated as a game
+         * controller at all - which now also means it does not count toward the
+         * splitscreen player count. Dropping SDL's community
+         * gamecontrollerdb.txt next to the executable under this name fixes
+         * that. Message spells the path out so it is actionable rather than
+         * just noise. */
+        fprintf(stderr,
+            "Failed to load controller mappings from '%s': %s\n"
+            "  Only SDL's built-in controller mappings are available. To add support for\n"
+            "  more controllers, place SDL's community gamecontrollerdb.txt at that path.\n",
+            reinterpret_cast<const char *>(controller_db_path.c_str()), SDL_GetError());
     }
 
     // Register fonts.
@@ -793,6 +1003,13 @@ int main(int argc, char** argv) {
     REGISTER_FUNC(recomp_get_lightning_intensity);
     REGISTER_FUNC(recomp_get_cutscene_bordering);
     REGISTER_FUNC(recomp_get_mp_enabled);
+    REGISTER_FUNC(recomp_set_splitscreen_player_count);
+    REGISTER_FUNC(recomp_get_connected_controller_count);
+    REGISTER_FUNC(recomp_get_effective_player_count);
+    REGISTER_FUNC(recomp_splitscreen_leave);
+    REGISTER_FUNC(recomp_splitscreen_left_pending);
+    REGISTER_FUNC(recomp_splitscreen_take_left_slot);
+    REGISTER_FUNC(recomp_splitscreen_clear_left);
     REGISTER_FUNC(recomp_get_ui_bounds);
     REGISTER_FUNC(recomp_get_ui_pillar);
     REGISTER_FUNC(recomp_get_gyro_deltas);

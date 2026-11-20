@@ -405,6 +405,135 @@ Gfx* func_global_asm_8065919C(Gfx* dl);
 Gfx* func_global_asm_8070835C(Gfx*, u8);
 extern Mtx D_2000180;
 Gfx* func_global_asm_8062CA70(Gfx* dl, s32 arg1, s32 arg2, f32 arg3, f32 arg4, f32 arg5, s32 arg6);
+Gfx* ss_seg2_per_viewport(Gfx* dl); /* patches_ui.c */
+Gfx* ss_barrel_backdrop(Gfx* dl, u8 p); /* patches_ui.c */
+extern int gameIsInAdventureMode(void);
+int ss_adventure_splitscreen(void); /* patches_ui.c - Adventure splitscreen, Kong Battle excluded */
+
+/* @recomp: Splitscreen - a Tag Barrel must not blank everybody else's map (2026-11-01).
+ *
+ * Symptom (user, 3P): when one player is in the Tag Barrel the other two screens go black.
+ *
+ * Measured (ev=chunkdraw, func_global_asm_80655DD0 probe): from the moment player 2 entered
+ * (control_state 0x42), the flags every viewport's map draw received dropped from 0x31030 to 0, for
+ * all three viewports, and came back when the barrel was done. Those flags are
+ * global_properties_bitfield, which the barrel itself clears on entry
+ * (func_global_asm_806833DC, code_80150.c: `global_properties_bitfield &= 0xFFFCFFCF`, alongside
+ * playCutscene(.., 0xE, 0xC)) - in 1P that is what turns the world off around the spotlit
+ * Kong-select. This function hands that one global to EVERY viewport's map draw
+ * (func_global_asm_8062CA70), so with the map switched off for the occupant it was switched off
+ * for everybody, leaving only actors on black. The camera half was already scoped to the
+ * occupant (ss_cs_cam, patches_interpolation.c); this is the render half.
+ *
+ * So: while some player is in a barrel, a viewport whose player is NOT draws with the flags as
+ * they were on the last frame nobody was in a barrel and no cutscene was running (the barrel
+ * clears them in the same update that starts its cutscene, so that frame never latches). The
+ * occupant's viewport keeps the live value, so their Kong-select looks as it does in 1P. Only the
+ * value passed to this draw changes - global_properties_bitfield itself is untouched. */
+#define SS_CS_TAG_BARREL 0x42
+static u32 ss_flags_latched = 0;
+static u8 ss_flags_have = 0;
+
+static u32 ss_viewport_draw_flags(void) {
+    s32 i;
+    u8 any_in = 0;
+    u8 me_in = 0;
+
+    if ((cc_number_of_players < 2) || (character_change_array == NULL)) {
+        return global_properties_bitfield;
+    }
+    for (i = 0; i < cc_number_of_players; i++) {
+        Actor *pl = character_change_array[i].playerPointer;
+        if (!character_change_array[i].does_player_exist || (pl == NULL)) {
+            continue;
+        }
+        if (pl->control_state == SS_CS_TAG_BARREL) {
+            any_in = 1;
+            if (i == cc_player_index) {
+                me_in = 1;
+            }
+        }
+    }
+    if (!any_in) {
+        if (is_cutscene_active == 0) {
+            ss_flags_latched = global_properties_bitfield;
+            ss_flags_have = 1;
+        }
+        return global_properties_bitfield;
+    }
+    if (me_in || !ss_flags_have) {
+        return global_properties_bitfield;
+    }
+    return ss_flags_latched;
+}
+
+// @recomp: Splitscreen - per-viewport camera setup. Body verbatim from the MATCHED decomp
+// (lib/dk64_decomp/src/global_asm/code_2F550.c:817-853) apart from the one marked call, which
+// re-points segment 2 at this viewport's own camera block before anything in the viewport is
+// drawn. See ss_seg2_per_viewport (patches_ui.c) for the bug and the measurements behind it.
+// It is a no-op in single player.
+RECOMP_PATCH Gfx *func_global_asm_8062C29C(Gfx *dl, f32 arg1, f32 arg2, f32 arg3, f32 arg4, f32 arg5, f32 arg6, f32 arg7, f32 arg8, f32 arg9) {
+    s32 pad[25];
+    Gfx *temp_s3;
+
+    temp_s3 = (Gfx *)&character_change_array[cc_player_index].unk1F0[D_global_asm_807444FC];
+    D_global_asm_807F5E64 = 0;
+    D_global_asm_807F5FB4 = arg7;
+    D_global_asm_807F5FB0 = arg8;
+    D_global_asm_807F5FAC = arg9;
+    D_global_asm_807F5FA8 = D_global_asm_807F5FAC;
+    D_global_asm_807F5FE0 = func_global_asm_80612D10(arg7 * 0.017453292f);
+    D_global_asm_807F5FE0 = (((D_global_asm_807F5FE0 - D_global_asm_807F5FDC) * 3.0) + D_global_asm_807F5FDC);
+    func_global_asm_8062DB70(arg1, arg2, arg3, arg4, arg5, arg6);
+    func_global_asm_8062A944(D_global_asm_807F5FB4, D_global_asm_807F5FB0, D_global_asm_807F5FA8);
+    func_global_asm_8062AC68(&character_change_array[cc_player_index].unk8[D_global_asm_807444FC]);
+    func_global_asm_8062AD28(arg1, arg2, arg3, &D_global_asm_807F5E68, &D_global_asm_807F5E20);
+    func_global_asm_8062D620(D_global_asm_807F5DE4, D_global_asm_807F5E60, D_global_asm_807F5FF0, arg1, arg2, arg3, 0, !D_global_asm_807F5FEC, (D_global_asm_80750AB4 >= 2));
+    /* @recomp: Splitscreen - this viewport's own segment-2 camera block. */
+    dl = ss_seg2_per_viewport(dl);
+    gSPSegment(dl++, 0x06, osVirtualToPhysical(D_global_asm_807F5DE8));
+    gSPSegment(dl++, 0x07, osVirtualToPhysical(D_global_asm_807F5DEC));
+    dl = func_global_asm_80722294(dl, character_change_array[cc_player_index].playerPointer, cc_player_index);
+    gSPSegment(dl++, 0x05, osVirtualToPhysical(temp_s3));
+    gDPSetHilite1Tile(temp_s3++, G_TX_RENDERTILE, &character_change_array[cc_player_index].unk1D0[D_global_asm_807444FC], 32, 32);
+    gSPEndDisplayList(temp_s3++);
+    func_global_asm_8062C99C(&character_change_array[cc_player_index].unk250[D_global_asm_807444FC], character_change_array[cc_player_index].unk270[0], character_change_array[cc_player_index].unk270[1], character_change_array[cc_player_index].unk270[2], character_change_array[cc_player_index].unk270[3]);
+    gSPPerspNormalize(dl++, character_change_array[cc_player_index].unk188);
+    /* @recomp: Splitscreen - widescreen for every tile, not just full-width ones (2026-11-01).
+     * User: the top viewport fills the widescreen window, the bottom two stay 4:3 with black bars
+     * (and the bottom-right one sometimes half-stretches). RT64 only widens a viewport that spans
+     * the framebuffer's whole width (rt64_framebuffer_renderer.cpp useWideViewport,
+     * rt64_projection_processor.cpp adjustAspectRatio); a half-width tile is compressed back to
+     * the centre 4:3. G_EX_ORIGIN_TILED (added to RT64 for this fork) tells it this viewport is one
+     * tile of a splitscreen layout, so it is widened like a full-width one: x mapped across the
+     * whole extended framebuffer and the projection aspect-adjusted - which tiles the wide screen
+     * exactly. RT64 captures the alignment when gSPViewport is issued (RSP::setViewport), so it is
+     * set here and reset to NONE by func_global_asm_805FD088 straight after the viewport loop,
+     * before the full-screen passes set their own viewport. Adventure only (Kong Battle keeps its
+     * 4:3 tiles and its HUD layout), and not when one full-screen view is up (AB4 == 1). */
+    if ((D_global_asm_80750AB4 >= 2) && ss_adventure_splitscreen()) {
+        /* @recomp: Splitscreen - a Tag Barrel occupant's tile has no world to cover its widened
+         * margins; black them first (ss_barrel_backdrop, patches_ui.c). */
+        Actor *ss_pl = character_change_array[cc_player_index].playerPointer;
+        if ((ss_pl != NULL) && (ss_pl->control_state == SS_CS_TAG_BARREL)) {
+            dl = ss_barrel_backdrop(dl, cc_player_index);
+        }
+        gEXSetViewportAlign(dl++, G_EX_ORIGIN_TILED, 0, 0);
+    }
+    gSPViewport(dl++, osVirtualToPhysical(&character_change_array[cc_player_index].unk250[D_global_asm_807444FC]));
+    gDPSetScissorFrac(dl++, G_SC_NON_INTERLACE, character_change_array[cc_player_index].unk270[0] * 4.0f, character_change_array[cc_player_index].unk270[1] * 4.0f, character_change_array[cc_player_index].unk270[2] * 4.0f, character_change_array[cc_player_index].unk270[3] * 4.0f);
+    gSPLookAt(dl++, osVirtualToPhysical(&character_change_array[cc_player_index].unk190[D_global_asm_807444FC]));
+    func_global_asm_80658E58(character_change_array[cc_player_index].unk270[0], character_change_array[cc_player_index].unk270[1], character_change_array[cc_player_index].unk270[2], character_change_array[cc_player_index].unk270[3]);
+    dl = func_global_asm_8065919C(dl);
+    dl = func_global_asm_8070835C(dl, cc_player_index);
+    gSPMatrix(dl++, osVirtualToPhysical(&character_change_array[cc_player_index].unk88[D_global_asm_807444FC]), G_MTX_NOPUSH | G_MTX_LOAD | G_MTX_PROJECTION);
+    gSPMatrix(dl++, osVirtualToPhysical(&character_change_array[cc_player_index].unk8[D_global_asm_807444FC]), G_MTX_NOPUSH | G_MTX_MUL | G_MTX_PROJECTION);
+    gSPMatrix(dl++, &D_2000180, G_MTX_NOPUSH | G_MTX_LOAD | G_MTX_MODELVIEW);
+    /* @recomp: Splitscreen - the map-draw flags for THIS viewport; see ss_viewport_draw_flags. */
+    dl = func_global_asm_8062CA70(dl, D_global_asm_807F5DE4, D_global_asm_807F5E60, arg1, arg2, arg3, ss_viewport_draw_flags());
+    gDPPipeSync(dl++);
+    return dl;
+}
 
 extern s32 func_global_asm_80626F8C(f32 arg0, f32 arg1, f32 arg2, f32 *arg3, f32 *arg4, s32 arg5, f32 arg6, s32 arg7);
 //@recomp: Seems to be used for the culling of many objects, including actors and props
@@ -621,6 +750,10 @@ Gfx *determineChunkFix(Gfx *dl, Chunk *ch) {
     return dl;
 }
 
+void ss_dscreen_draw_probe(void); /* defined after Struct807F93F4, below */
+extern f32 *D_global_asm_8076A0B4; /* per-chunk light, red (code_5E2F0.c); also declared below */
+extern s16 D_global_asm_80748300;  /* dynamic lights queued this frame; also declared below */
+
 // @recomp: Chunk bounds fix
 RECOMP_PATCH Gfx *func_global_asm_80655DD0(Gfx * dl, Struct80655DD0_arg1 * arg1, f32 arg2, f32 arg3, f32 arg4, s32 arg5) {
     s32 i;
@@ -629,6 +762,51 @@ RECOMP_PATCH Gfx *func_global_asm_80655DD0(Gfx * dl, Struct80655DD0_arg1 * arg1,
     s32 sp60;
 
     var_s6 = 0;
+    /* @recomp: Splitscreen probe (2026-10-26) - Japes tunnel by bananaport 4: only the viewport
+     * of the player inside goes black, and only while inside, wherever the other player is
+     * (user). This is that viewport's map draw; log what it is about to draw - the camera's
+     * chunk, the player's chunk, the far plane and the number of chunks on the draw list - on any
+     * change, plus a heartbeat every 120 calls so silence means "not called". Remove once settled.
+     * 2026-11-01: also in single player on Japes, so a 1P walk through the tunnel gives the
+     * baseline (light/camlight/dark/lights) the splitscreen records are compared against. */
+    if ((cc_number_of_players >= 2) || (current_map == MAP_JAPES)) {
+        static s16 ss_ck_last_cam[4] = { -2, -2, -2, -2 };
+        static s16 ss_ck_last_n[4] = { -2, -2, -2, -2 };
+        static u32 ss_ck_calls[4];
+        u8 v = cc_player_index & 3;
+        s16 ss_cam = character_change_array[cc_player_index].chunk;
+        s16 ss_pl = (character_change_array[cc_player_index].playerPointer != NULL)
+            ? character_change_array[cc_player_index].playerPointer->unk12C : -3;
+        ss_ck_calls[v]++;
+        if ((ss_cam != ss_ck_last_cam[v]) || ((s16)D_global_asm_807F6C80 != ss_ck_last_n[v]) ||
+                ((ss_ck_calls[v] % 120) == 0)) {
+            ss_ck_last_cam[v] = ss_cam;
+            ss_ck_last_n[v] = (s16)D_global_asm_807F6C80;
+            /* light (2026-11-01): the camera chunk's light level x1000 - D_global_asm_8076A0B4, the
+             * red channel the chunk-light fades write (func_global_asm_80659F7C). User: player 1's
+             * screen goes dark in the Japes tunnel while the map is still drawn (n > 0 throughout),
+             * so this says whether that viewport's chunk is being lit dark. */
+            /* camlight / dark / lights (2026-11-01): the tunnel chunk's own light is a fixed 0.298,
+             * set once at map load (func_global_asm_8062F050 -> 80650ECC), so what makes it visible
+             * is DYNAMIC light. camlight = this viewport's camera carries its light
+             * (CaaD->unkAC & 1; func_global_asm_8068BA2C creates it - from
+             * character_change_array[0]'s eye, whoever's camera it is); dark = its player is in a
+             * dark area (PaaD->unk1F0 & 0x04000000, set by message type 3); lights = dynamic lights
+             * queued this frame (createLight). */
+            Actor *ss_pl_actor = character_change_array[cc_player_index].playerPointer;
+            Actor *ss_cam_actor = (ss_pl_actor != NULL) ? ss_pl_actor->PaaD->unk104 : NULL;
+            recomp_printf("[SS] t=0 m=%d np=%d p=%d ev=chunkdraw calls=%d cam=%d pl=%d n=%d first=%d far=%d flags=%X light=%d camlight=%d dark=%d lights=%d\n",
+                (int)current_map, (int)cc_number_of_players, (int)v, (int)ss_ck_calls[v],
+                (int)ss_cam, (int)ss_pl, (int)D_global_asm_807F6C80,
+                (D_global_asm_807F6C80 > 0) ? (int)D_global_asm_807F6C58[0] : -1,
+                (int)character_change_array[cc_player_index].far, (u32)arg5,
+                ((D_global_asm_8076A0B4 != NULL) && (ss_cam >= 0) && (ss_cam < 64))
+                    ? (int)(D_global_asm_8076A0B4[ss_cam] * 1000.0f) : -1,
+                (ss_cam_actor != NULL) ? (int)(((CameraPaad *)ss_cam_actor->additional_actor_data)->unkAC & 1) : -1,
+                (ss_pl_actor != NULL) ? (int)((ss_pl_actor->PaaD->unk1F0 & 0x04000000) != 0) : -1,
+                (int)D_global_asm_80748300);
+        }
+    }
     sp60 = D_global_asm_807F5FEC && character_change_array[cc_player_index].fov_y == 45.0;
     gDPPipeSync(dl++);
     if (arg5 & 0x10) {
@@ -726,6 +904,8 @@ RECOMP_PATCH Gfx *func_global_asm_80655DD0(Gfx * dl, Struct80655DD0_arg1 * arg1,
         dl = func_global_asm_8065FD88(dl, var_s6, 1);
         gSPMatrix(dl++, &D_2000180, G_MTX_NOPUSH | G_MTX_LOAD | G_MTX_MODELVIEW);
         gDPPipeSync(dl++);
+        /* @recomp: Splitscreen probe - draw side of ev=dscalc (see func_global_asm_8066308C). */
+        ss_dscreen_draw_probe();
         dl = func_global_asm_806634A4(dl);
     }
     for (i = D_global_asm_807F6C80 - 1; i >= 0; i--) {
@@ -1400,6 +1580,24 @@ extern s32 D_global_asm_807F93F8;
 extern s16 func_global_asm_80665DE0(f32 arg0, f32 arg1, f32 arg2, f32 arg3);
 extern f32 func_global_asm_80611BB4(f32 arg0, f32 arg1);
 
+/* @recomp: Splitscreen probe - the draw-side record for ev=dscalc: the scroll values the light
+ * shaft quads are about to be drawn with, in whichever viewport is drawing. If player 2's
+ * dsdraw shows player 1's u12, the compute is being skipped or fed player 1's camera. */
+void ss_dscreen_draw_probe(void) {
+    static u32 ss_dd_calls[4];
+    u8 v;
+    if (cc_number_of_players < 2 || D_global_asm_807F93F8 <= 0) {
+        return;
+    }
+    v = cc_player_index & 3;
+    if ((ss_dd_calls[v]++ & 63) == 0) {
+        recomp_printf("[SS] t=0 m=%d np=%d p=%d ev=dsdraw calls=%d u12=%d u13=%d vis=%d\n",
+            (int)current_map, (int)cc_number_of_players, (int)v, (int)ss_dd_calls[v],
+            (int)D_global_asm_807F93F4[0].unk12, (int)D_global_asm_807F93F4[0].unk13,
+            (int)D_global_asm_807F93F4[0].unk11);
+    }
+}
+
 // @recomp: Distant Screen renderer
 RECOMP_PATCH void func_global_asm_8066308C(f32 arg0, f32 arg1, f32 arg2) {
     f32 temp_f12;
@@ -1426,6 +1624,23 @@ RECOMP_PATCH void func_global_asm_8066308C(f32 arg0, f32 arg1, f32 arg2) {
         // } else {
         //     D_global_asm_807F93F4[i].unk11 = 0;
         // }
+    }
+    /* @recomp: Splitscreen probe (2026-10-26) - the waterfall light shaft on Isles follows player
+     * 1's camera in player 2's viewport (user screenshots). These quads are static world-space
+     * vertices (written only by func_global_asm_80662B90 at load; drawn as G_VTX by 80663594)
+     * whose only camera-dependent inputs are unk12/unk13, the texture scroll computed here from
+     * the camera position passed in. Log which viewport called and with what camera, so the log
+     * shows whether player 2's pass ever reaches this with player 2's eye. Throttled per
+     * viewport; ss_dscreen_draw below is the matching draw-side record. Remove once settled. */
+    if (cc_number_of_players >= 2 && D_global_asm_807F93F8 > 0) {
+        static u32 ss_ds_calls[4];
+        u8 v = cc_player_index & 3;
+        if ((ss_ds_calls[v]++ & 63) == 0) {
+            recomp_printf("[SS] t=0 m=%d np=%d p=%d ev=dscalc calls=%d camx=%d camz=%d u12=%d u13=%d n=%d\n",
+                (int)current_map, (int)cc_number_of_players, (int)v, (int)ss_ds_calls[v],
+                (int)arg0, (int)arg2, (int)D_global_asm_807F93F4[0].unk12,
+                (int)D_global_asm_807F93F4[0].unk13, (int)D_global_asm_807F93F8);
+        }
     }
 }
 
@@ -1679,7 +1894,13 @@ RECOMP_PATCH void func_global_asm_8065A884(void) {
     for (i = 0; i < D_global_asm_807FBB34; i++) {
         spC8[i] = FALSE;
     }
-    for (i = 0; (i < D_global_asm_80748300) && (cc_number_of_players < 3); i++) {
+    /* @recomp: Splitscreen - dynamic lights for actors in 3-4 player Adventure (2026-11-01).
+     * Vanilla skips this whole pass with three or more players (`cc_number_of_players < 3`, also
+     * at 0x8065B840 in the recompiled loop condition) - Kong Battle's performance limit. In
+     * Adventure that left every actor in a dark-by-design area (Japes tunnel chunk 8, chunk light
+     * a fixed 0.298 set at map load) unlit by its torches: the user's "screen goes dark" in 3P.
+     * Kong Battle keeps the limit. */
+    for (i = 0; (i < D_global_asm_80748300) && ((cc_number_of_players < 3) || ss_adventure_splitscreen()); i++) {
         light = &lightarray[i];
         if ((func_global_asm_8065C240(light)) && (sp14C < 0xC)) {
             sp14C += 1;
@@ -1952,4 +2173,87 @@ RECOMP_PATCH s16 func_global_asm_8065BAA0(f32 arg0, f32 arg1, s32 arg2, s16 arg3
         }
     }
     return D_global_asm_807F7BC0;
+}
+
+/* @recomp: Splitscreen - vines swing for whoever is holding them (2026-11-01).
+ *
+ * Symptom (user): floating vines only swing for player 1.
+ *
+ * Cause. The vine/chain behaviour func_global_asm_80698120 (unmatched; commented C in
+ * code_9CE20.c:29-218) is an ACTOR, and every player test in it means player 1:
+ *   - PaaD = character_change_array->playerPointer->PaaD (line 41) - player 1's;
+ *   - the swing builds only while `gPlayerPointer->unk6A & 0x40` and this vine is
+ *     PaaD->unk130, i.e. while PLAYER 1 holds THIS vine (lines 172, 186);
+ *   - the swing-jump launch (PaaD->unk14C/150/154, lines 199-210) is written to player 1;
+ *   - grabbability is switched off by player 1's control_state 0x63 (line 81).
+ * gPlayerPointer is permanently player 1 (ARCHITECTURE.md section 1), so player 2 can hang on a
+ * vine that never moves and never gets the launch.
+ *
+ * Fix, the same shape as the Tag Barrel fix (us.toml, 806836D0): for the duration of the body,
+ * make the player actually holding THIS vine "the player" - gPlayerPointer and
+ * character_change_array[0].playerPointer, the only two ways the body reaches a player - and
+ * restore both straight after. The rider test is the body's own: (actor->unk6A & 0x40) &&
+ * PaaD->unk130 == this vine. Player 1 wins a tie, and with no rider (or a single player) the
+ * body runs exactly as vanilla. Done in the four matched 8-instruction wrappers, which only
+ * pass the segment count (code_9CE20.c:221-235), so the unmatched body is untouched. Not a
+ * global retarget: the doc's reverted central fix left gPlayerPointer latched across the whole
+ * actor pass; this holds it for one call. */
+extern Actor *gPlayerPointer;
+extern Actor *gCurrentActorPointer;
+void func_global_asm_80698120(u8 arg0);
+
+static void ss_vine_tick(u8 segments) {
+    static Actor *ss_vine_last_rider[4];
+    Actor *vine = gCurrentActorPointer;
+    Actor *rider = NULL;
+    Actor *saved_gpp;
+    Actor *saved_cc0;
+    s32 i;
+    u8 idx = 0;
+
+    if ((cc_number_of_players >= 2) && (character_change_array != NULL)) {
+        for (i = 0; i < cc_number_of_players; i++) {
+            Actor *pl = character_change_array[i].playerPointer;
+            if (!character_change_array[i].does_player_exist || (pl == NULL)) {
+                continue;
+            }
+            if ((pl->unk6A & 0x40) && (pl->PaaD->unk130 == vine)) {
+                rider = pl;
+                idx = i;
+                break;
+            }
+        }
+    }
+    if ((rider == NULL) || (idx == 0)) {
+        func_global_asm_80698120(segments);
+        return;
+    }
+    if (ss_vine_last_rider[idx & 3] != vine) {
+        ss_vine_last_rider[idx & 3] = vine;
+        recomp_printf("[SS] t=0 m=%d np=%d p=%d ev=vine vine=%X type=%d rider=%X\n",
+            (int)current_map, (int)cc_number_of_players, (int)idx, (u32)vine, (int)vine->unk58, (u32)rider);
+    }
+    saved_gpp = gPlayerPointer;
+    saved_cc0 = character_change_array[0].playerPointer;
+    gPlayerPointer = rider;
+    character_change_array[0].playerPointer = rider;
+    func_global_asm_80698120(segments);
+    gPlayerPointer = saved_gpp;
+    character_change_array[0].playerPointer = saved_cc0;
+}
+
+RECOMP_PATCH void func_global_asm_80698FEC(void) {
+    ss_vine_tick(0xE);
+}
+
+RECOMP_PATCH void func_global_asm_8069900C(void) {
+    ss_vine_tick(0xB);
+}
+
+RECOMP_PATCH void func_global_asm_8069902C(void) {
+    ss_vine_tick(0xB);
+}
+
+RECOMP_PATCH void func_global_asm_8069904C(void) {
+    ss_vine_tick(0xE);
 }

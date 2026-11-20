@@ -65,3 +65,666 @@ before_vram = 0x8060B140
 func = "func_global_asm_80601D24"
 vram = 0x80601DE4
 value = 0x24150000 #li $s5, 0
+
+# @recomp: Splitscreen - let the real skybox render when cc_number_of_players >= 2.
+#
+# func_global_asm_8070835C is the skybox dispatcher, called once per viewport from
+# func_global_asm_8062C29C (code_2F550.c:846) as `func_global_asm_8070835C(dl, cc_player_index)`.
+# Its first act is to hard-gate the entire skybox on the player count:
+#
+#   0x8070836C: slti $at, $v0, 0x2      # $v0 = cc_number_of_players (byte at 0x807FC928)
+#   0x80708370: beq  $at, $zero, L_80708394
+#
+# i.e. if cc_number_of_players >= 2 it branches AWAY from the skybox path. Only the
+# single-player fall-through reaches the `global_properties_bitfield & 0x10` test and from
+# there L_8070851C, which is the one and only call site of the skybox manager
+# func_global_asm_80707980. The multiplayer path instead emits a gDPFillRectangle with fill
+# colour 0x00010001 (opaque black in RGBA5551) over each viewport's rect - which is exactly
+# the "black unrendered sky" symptom in Adventure Mode splitscreen. This is vanilla Kong
+# Battle behaviour (note the explicit MAP_KONG_BATTLE_ARENA_2 special case further down that
+# same branch), not a port bug; forcing multiplayer on an Adventure map simply trips it.
+#
+# Forcing $at = 1 makes the branch never taken, so multiplayer follows the identical path
+# single player already does. It cannot regress single player: there $at is already 1, so the
+# branch was never taken to begin with. The main menu still works, because that path depends
+# on global_properties_bitfield bit 0x10, which the map load deliberately leaves clear for
+# MAP_MAIN_MENU / MAP_TITLE_SCREEN (code_450.c:1017/1020) and sets for every other map
+# (code_450.c:1015, `|= 0x30030`) - so the menu still falls through to L_80708394 and its
+# func_global_asm_80706F90 early-out. Genuine Kong Battle is visually unaffected: none of the
+# arena map ids appear in func_global_asm_80707980's switch, so they hit its `default:` case,
+# which does the same per-viewport black fill they get today.
+#
+# The companion change is mandatory: patches/patches_framebuffer.c's skybox renderer emits its
+# OWN gSPViewport/gDPSetScissor hardcoded to character_change_array[0] and never restores
+# them, so without indexing those by cc_player_index the sky lands only in player 1's rect and
+# then retargets the world render of every later viewport. See func_global_asm_80704B20 there.
+#
+# A mod-side RECOMP_PATCH is not an option here: func_global_asm_8070835C is unmatched in the
+# decomp (#pragma GLOBAL_ASM, code_103AB0.c:723), so there is no C body to reproduce. Nor is a
+# per-frame state fixup, because the gate is a display-list construction decision evaluated
+# fresh every frame - there is no persistent state to correct.
+[[patches.hook]]
+func = "func_global_asm_8070835C"
+text = "ctx->r1 = 1;" # $at = 1, so the `cc_number_of_players >= 2` branch is never taken
+before_vram = 0x80708370
+
+# --- Transformation (Rambi / Enguarde): read the player's own PaaD, not PaaD + 4*playerIndex ---
+#
+# Crash (user, 3P, 2026-11-04): player 3 (DK) entered the Rambi barrel on Japes and the game died
+# with an access violation at func_global_asm_806C8DE0+0x107, via 806ED6B0 -> 806C8E58 ->
+# 806C8F8C -> 806F833C -> 806C8DE0. Fault address was rdram+0x1EC, i.e. the `lh 0x1EE` (endian
+# XOR'd) off a NULL base; rdx held 0x80290D60, which the telemetry names as player 3's actor.
+#
+# Root cause, read out of RecompiledFuncs/funcs_41.c. When current_character_index[playerIndex]
+# is 6 or 7 (Rambi/Enguarde) the function loads
+#     0x806C8E2C  sll  $t9, $a1, 2
+#     0x806C8E30  addu $t0, $v0, $t9          ; $v0 = character_change_array[playerIndex].playerPointer
+#     0x806C8E34  lw   $v1, 0x174($t0)        ; Player + 0x174 + 4*playerIndex
+# The decomp renders this as `Player->AAD_as_array[playerIndex]`. 0x174 is the PaaD pointer, so
+# that is correct only for playerIndex 0. That's a vanilla bug that never fires, because Kong Battle
+# has no transformation barrels. For player 2 it reads Player+0x178 (unk178, a valid pointer, so
+# a silently wrong Kong index); for player 3 it read Player+0x17C, which was 0, and crashed.
+#
+# Fix: drop the index term so every player reads its own Actor's +0x174. $t0 is dead after this
+# load, and player 0 is unchanged (the term was 0). Hook rather than RECOMP_PATCH because the
+# value to correct is a register live at one instruction.
+[[patches.hook]]
+func = "func_global_asm_806C8DE0"
+text = "ctx->r8 = ctx->r2; /* $t0 = playerPointer, so the lw reads PaaD at +0x174 for every player */"
+before_vram = 0x806C8E34
+
+# --- Adventure-mode pad warp: hand the emitter the player who is actually on the pad ---
+#
+# Root cause, read verbatim out of RecompiledFuncs/funcs_13.c (func_global_asm_8063FA48 is
+# unmatched, so the recompiler output is ground truth). Prop-script opcode 0x49 is the pad-warp
+# emitter, and at vram 0x8064156C it does:
+#
+#     lui $t9, 0x8080 / lw $t9, -0x36DC($t9)   ->  $t9 = character_change_array (0x807FC924)
+#     lw  $a1, 0x4($t9)                        ->  $a1 = [0].playerPointer, NO index scaling
+#
+# so the warp target is hardcoded to player 1 and only player 1 ever bananaports.
+#
+# The fix is an identity test, not a proximity guess. The prop-script CONDITION that decided to
+# run this execution block already iterates every player (commented-out C at
+# lib/dk64_decomp/src/global_asm/code_42630.c:738-752, func_global_asm_8063EA14):
+#
+#     for (i = 0; i < cc_number_of_players; i++)
+#         if (character_change_array[i].does_player_exist) {
+#             player = character_change_array[i].playerPointer;
+#             if ((player->locked_to_pad == 1) && (arg2 == player->unk10C)) ...
+#
+# That test is already multiplayer-correct - it is why the script fires at all when player 2
+# steps on a pad. Only the emitter forgot to ask who matched. `arg2` there is the prop id, the
+# third parameter of func_global_asm_8063FA48, which the prologue saves to 0xD0($sp)
+# (`sw $a2, 0xD0($sp)` at 0x8063FA58, after the -0xC8 adjust) and never disturbs - so it is
+# still live at the call site and we can re-run the identity test exactly.
+#
+# Offsets, all confirmed against lib/dk64_decomp/include/structs.h:
+#   CharacterChange stride 0x2F0 (does_player_exist +0x00, playerPointer +0x04)
+#   Actor: unk10C +0x10C (s16 prop id), locked_to_pad +0x110 (u8)
+#
+# Two-tier match: prefer a player whose locked_to_pad is engaged AND whose unk10C is this prop,
+# otherwise accept the prop-id match alone. Measurement in an earlier session found an on-pad
+# player reading locked_to_pad == 0 while a far player read 1, so the lock byte is not reliable
+# on its own; unk10C is the identity, the lock byte only breaks ties. No match at all leaves $a1
+# untouched, i.e. exactly vanilla - which keeps scripted/cutscene warps that genuinely target
+# player 1 working.
+#
+# Placed at 0x80641578 rather than on the `jal` itself: by then all four register arguments are
+# loaded ($a1 at 0x8064156C) and the remaining instructions only write stack arguments we do not
+# touch.
+#
+# --- 2026-10-26 correction: the identity test above was asking about the WRONG object ---
+#
+# The Sep 26 capture: all 9 emissions came from the script of object 19 (`padwarp prop=19`), but
+# the player standing on the bananaport at that moment read `lock=1 padid=21`. No player is ever
+# on object 19, so the own-prop test could never match - not for player 2, and not for player 1
+# either, which is how we know the test (not player 2) was broken. Every offset was re-checked
+# against RecompiledFuncs and is correct (cond loop 0x8063F1F4 uses stride 0x2F0, compares
+# MEM_BU 0x110 and MEM_H 0x10C against (s16)$a2); the object was the problem.
+#
+# What 0x49 actually does also changes the picture. It calls
+#   func_global_asm_8067ABC0(NULL, player, type, ...) -> func_global_asm_80679200(player, ...)
+# which QUEUES AN INTERACTION MESSAGE ON ONE ACTOR. Each actor's own func_global_asm_806794EC
+# drains its own queue into D_global_asm_807FBB70 during its own tick, so that record is
+# effectively per-actor: a pad works for exactly the player the message is addressed to.
+#
+# Monkey Smash is the working comparison and does precisely what 0x49 does not. Its pad sender
+# func_global_asm_8064BD2C (propScripts.c:2308) is the ONLY other caller of 8067ABC0 in the game,
+# and it first asks func_global_asm_8064BCB0 which player has locked_to_pad == 1 &&
+# unk10C == <the pad> (&& unk10E == sub-id), then addresses character_change_array[thatPlayer].
+# Adventure's 0x49 hardcodes [0]. Same identity test - the fix is to ask it about the right pad.
+#
+# --- 2026-10-26 13:35 capture: the link is a STATE WRITE, not a 0x31 read ---
+#
+# ev=propblock showed both Isles warp blocks (objects 16 and 19) gated by ONE condition,
+# 0x01(20,0,0) = "my own unk48[0] == 20" - a script state machine, no player test, no 0x31. And
+# the trigger is a different pad: player 2 crouched on pad 15 -> object 16 emitted (21x), player
+# 2 on pad 21 -> object 19 emitted. So player 2's arrival IS detected; vanilla then mails the
+# warp to player 1 (`p0 padfill occ=1 type=5` while p0 stood elsewhere), and the first version of
+# this hook had no way to get from 16 back to 15. The 0x31 hypothesis is disproven for these.
+#
+# Identity, exactly, with no timing heuristics: the player to warp is the one standing on a pad
+# X such that X's script WRITES this emitter's state. The execution opcodes that write another
+# object's state, all addressing it through the slot table D_global_asm_807F6240 (s16[600]):
+#   0x05  func_global_asm_806418E8(slot=args[0], value, var)   direct set   code_42630.c:1608
+#   0x1C  unk48[args[1]] += args[2] on slot args[0]                          code_42630.c:1657
+#   0x58  func_global_asm_8063DB3C(key, slot=args[1], value)    deferred set code_42630.c:1784
+# The reverse link (this emitter's own script reading X via condition 0x31 in ANY of its blocks)
+# is also accepted, since another pad pair may be wired that way round.
+#
+# Walking a pad's script from its id, every offset confirmed in RecompiledFuncs:
+#   id -> index: func_global_asm_80659470 = hash D_global_asm_807F7370[abs(id) % 100], nodes
+#                {s32 id @0, s32 index @4, next @8} (recompiled 0x80659480-0x806594B8)
+#   Prop:        D_global_asm_807F6000 is a POINTER (lw 0x6000), stride 0x90 (v0*9<<4 at
+#                0x8063F10C), Prop_ScriptData* at +0x7C (0x8063F11C)
+#   script:      first PropScriptBlock* at +0xA0 (runner 8063E0D4: lw $s2, 0xA0($a0))
+#   block:       cond count u8 +0x00, conds +0x02 stride 8; exec count u8 +0x2A, execs +0x2C
+#                stride 8 ({u16 op; s16 args[3]}, exec op unmasked: sltiu 0x97 at 0x8063FA68);
+#                next block +0x4C
+#
+# via= in the log: 0/1 own object, 2 the standing pad writes this emitter, 3 this emitter reads
+# the standing pad, -1 no link (vanilla player 1 stands). linked= is the pad the chosen player
+# stood on.
+#
+# The block is reachable because func_global_asm_8063E0D4 (the only caller of 8063FA48; jal at
+# 0x8063E2B0) keeps the current PropScriptBlock* in $s2 and 8063FA48 never writes $s2 (checked
+# over its whole recompiled body). Layout from that loop: condition_count u8 +0x00, conditions
+# from +0x02 stride 8 ({u16 op; s16 args[3]}, op & 0x8000 = negate), so at most 5 conditions
+# before execution_count at +0x2A.
+[[patches.hook]]
+func = "func_global_asm_8063FA48"
+before_vram = 0x80641578
+text = """{
+    extern void ss_log_padwarp(int, int, int, int, int, int, int);
+    extern void ss_log_propblock(int, int, int, int, const int16_t*);
+    uint8_t ss_n = MEM_BU(0x0, (int32_t)0x807FC928); /* cc_number_of_players */
+    if (ss_n >= 2) {
+        gpr ss_arr = (gpr)(int32_t)MEM_W(0x0, (int32_t)0x807FC924);
+        gpr ss_props = (gpr)(int32_t)MEM_W(0x0, (int32_t)0x807F6000);
+        int16_t ss_prop = (int16_t)MEM_W(0xD0, ctx->r29);
+        int ss_map = (int)MEM_W(0x0, (int32_t)0x8076A0A8); /* current_map */
+        gpr ss_blk = ctx->r18; /* runner's PropScriptBlock* - see comment above */
+        int16_t ss_words[20];
+        int16_t ss_reads[8];
+        int16_t ss_pad[4];
+        gpr ss_pp[4];
+        int8_t ss_hit[4];
+        int ss_nreads = 0, ss_nc = 0, ss_c, ss_job, ss_k;
+        uint8_t ss_i;
+
+        /* Log the gating conditions of this block, once per object per map. */
+        if (ss_blk != 0) {
+            ss_nc = MEM_BU(0x0, ss_blk);
+            if (ss_nc > 5) ss_nc = 5;
+            for (ss_c = 0; ss_c < ss_nc; ss_c++) {
+                gpr ss_ins = ss_blk + 2 + (gpr)ss_c * 8;
+                ss_words[ss_c * 4 + 0] = (int16_t)MEM_HU(0x0, ss_ins);
+                ss_words[ss_c * 4 + 1] = MEM_H(0x2, ss_ins);
+                ss_words[ss_c * 4 + 2] = MEM_H(0x4, ss_ins);
+                ss_words[ss_c * 4 + 3] = MEM_H(0x6, ss_ins);
+            }
+            ss_log_propblock(ss_map, (int)ss_n, (int)ss_prop, ss_nc, ss_words);
+        }
+
+        for (ss_i = 0; ss_i < 4; ss_i++) { ss_pad[ss_i] = -1; ss_pp[ss_i] = 0; ss_hit[ss_i] = 0; }
+        if (ss_arr != 0) {
+            for (ss_i = 0; ss_i < ss_n && ss_i < 4; ss_i++) {
+                gpr ss_e = ss_arr + (gpr)ss_i * 0x2F0;
+                if (MEM_BU(0x0, ss_e) == 0) continue;
+                ss_pp[ss_i] = (gpr)(int32_t)MEM_W(0x4, ss_e);
+                if (ss_pp[ss_i] != 0) ss_pad[ss_i] = MEM_H(0x10C, ss_pp[ss_i]);
+            }
+        }
+
+        /* job -1 scans THIS emitter's script for 0x31 reads; job i scans the script of the pad
+         * player i stands on for writes to this emitter. */
+        for (ss_job = -1; ss_job < (int)ss_n && ss_job < 4 && ss_props != 0; ss_job++) {
+            int32_t ss_obj = (ss_job < 0) ? (int32_t)ss_prop : (int32_t)ss_pad[ss_job];
+            int32_t ss_idx = -1;
+            gpr ss_node, ss_scr, ss_b;
+            int ss_guard;
+            if (ss_job >= 0) {
+                if (ss_obj < 0) continue;
+                if (ss_obj == (int32_t)ss_prop) { ss_hit[ss_job] = 1; continue; }
+                for (ss_k = 0; ss_k < ss_nreads; ss_k++) {
+                    if ((int32_t)ss_reads[ss_k] == ss_obj) { ss_hit[ss_job] = 3; break; }
+                }
+                if (ss_hit[ss_job]) continue;
+            }
+            ss_node = (gpr)(int32_t)MEM_W(0x0, (int32_t)0x807F7370 +
+                          (int32_t)(((ss_obj > 0) ? ss_obj : -ss_obj) % 100) * 4);
+            for (ss_guard = 0; ss_node != 0 && ss_guard < 64; ss_guard++) {
+                if ((int32_t)MEM_W(0x0, ss_node) == ss_obj) { ss_idx = (int32_t)MEM_W(0x4, ss_node); break; }
+                ss_node = (gpr)(int32_t)MEM_W(0x8, ss_node);
+            }
+            if (ss_idx < 0) continue;
+            ss_scr = (gpr)(int32_t)MEM_W(0x7C, ss_props + (gpr)ss_idx * 0x90);
+            if (ss_scr == 0) continue;
+            ss_b = (gpr)(int32_t)MEM_W(0xA0, ss_scr);
+            for (ss_guard = 0; ss_b != 0 && ss_guard < 64; ss_guard++) {
+                if (ss_job < 0) {
+                    int ss_cc = MEM_BU(0x0, ss_b);
+                    for (ss_c = 0; ss_c < ss_cc && ss_c < 5; ss_c++) {
+                        gpr ss_ins = ss_b + 2 + (gpr)ss_c * 8;
+                        int16_t ss_s = MEM_H(0x2, ss_ins);
+                        if ((MEM_HU(0x0, ss_ins) & 0x7FFF) == 0x31 && ss_s >= 0 && ss_s < 600 && ss_nreads < 8) {
+                            ss_reads[ss_nreads++] = MEM_H(0x0, (int32_t)0x807F6240 + ss_s * 2);
+                        }
+                    }
+                } else {
+                    int ss_ec = MEM_BU(0x2A, ss_b);
+                    for (ss_c = 0; ss_c < ss_ec && ss_c < 4; ss_c++) {
+                        gpr ss_ins = ss_b + 0x2C + (gpr)ss_c * 8;
+                        uint16_t ss_op = (uint16_t)MEM_HU(0x0, ss_ins);
+                        int16_t ss_s = -1;
+                        if (ss_op == 0x05 || ss_op == 0x1C) ss_s = MEM_H(0x2, ss_ins);
+                        else if (ss_op == 0x58) ss_s = MEM_H(0x4, ss_ins);
+                        if (ss_s >= 0 && ss_s < 600 &&
+                                MEM_H(0x0, (int32_t)0x807F6240 + ss_s * 2) == ss_prop) {
+                            ss_hit[ss_job] = 2;
+                        }
+                    }
+                    if (ss_hit[ss_job]) break;
+                }
+                ss_b = (gpr)(int32_t)MEM_W(0x4C, ss_b);
+            }
+        }
+
+        {
+            int ss_chosen = -1, ss_strong = 0, ss_via = -1;
+            for (ss_i = 0; ss_i < ss_n && ss_i < 4; ss_i++) {
+                int ss_lock;
+                if (!ss_hit[ss_i]) continue;
+                ss_lock = MEM_BU(0x110, ss_pp[ss_i]) != 0;
+                if (ss_chosen < 0 || (ss_lock && !ss_strong)) {
+                    ss_chosen = ss_i; ss_strong = ss_lock; ss_via = ss_hit[ss_i];
+                }
+            }
+            ss_log_padwarp((int)ss_prop, (int)ss_n, ss_chosen, ss_strong, ss_map, ss_via,
+                           ss_chosen >= 0 ? (int)ss_pad[ss_chosen] : -1);
+            if (ss_chosen >= 0) ctx->r5 = ss_pp[ss_chosen];
+        }
+    }
+}"""
+
+# --- Tag Barrel: swap the Kong of the player who is IN the barrel (2026-10-26) ---
+#
+# Symptom (user): player 1 jumps in and picks a Kong -> player 2 changes Kong, player 1 stays DK.
+#
+# Cause. The barrel (func_global_asm_8068412C, code_80150.c) records who entered it -
+# YaaD->unk0 = D_global_asm_807FBB70.unk1FC, the entering player's Actor - but the Kong change it
+# performs from its selection state, the unmatched func_global_asm_806836D0, works on the
+# CURRENT-PLAYER globals, never on that actor:
+#   jal 806C8E58 (0x806839F0) -> current_character_index[cc_player_index] = new Kong
+#                                 (code_CC800.c:475-493), then 806C8F8C swaps gCurrentPlayer's
+#                                 model/animation state (code_CC800.c:503-519)
+# Those globals belong to the PLAYER pass (func_global_asm_8067B100 sets them at the top of each
+# player's tick); the barrel is an ACTOR, ticked after every player, so they still name the LAST
+# player ticked - player 2 with two players. Measured: every [kongswap] record across today's
+# captures changed slot 1 and logged cc_player_index=1 (map 34).
+#
+# Fix, mirroring the engine itself: for the duration of 806836D0 make the barrel's occupant the
+# current player by calling func_global_asm_8067B100 on it (the mod's patched version, so the
+# shared-inventory rule for D_global_asm_807FD568 applies), then call it again on the previous
+# current player at the single exit (every path branches to L_80683A6C; N64Recomp emits a hook
+# after the label, recompilation.cpp:837/847). 8067B100 also zeroes the player's unk2C1, which is
+# read later in the frame (prop condition 0x1B), so every player's unk2C1 is saved and restored.
+# Two further player-1 hardcodes inside 806836D0 are re-indexed by the (now correct)
+# cc_player_index: the selection input D_global_asm_807FD610[0] (stride 0x34, struct ends s16 at
+# +0x32, variables.h:141-157; recompiled multiplier at 0x806E00E0) at 0x80683738/0x80683794, and
+# character_change_array[0].unk2E2 |= 0x11 at 0x80683A40. func_global_asm_80709464(0) is left
+# alone: it refills health in PlayerProgress[0], which is the shared record in splitscreen.
+# Gated on cc_number_of_players >= 2; single player is untouched.
+[[patches.hook]]
+func = "func_global_asm_806836D0"
+before_vram = 0x806836E0
+text = """{
+    extern void ss_tb_set(int, uint32_t);
+    uint8_t ss_n = MEM_BU(0x0, (int32_t)0x807FC928); /* cc_number_of_players */
+    ss_tb_set(0, 0);
+    if (ss_n >= 2) {
+        gpr ss_arr = (gpr)(int32_t)MEM_W(0x0, (int32_t)0x807FC924);
+        gpr ss_actor = (gpr)(int32_t)MEM_W(0x0, ctx->r4);           /* YaaD->unk0: the occupant */
+        gpr ss_prev = (gpr)(int32_t)MEM_W(0x0, (int32_t)0x807FBB48); /* gCurrentPlayer */
+        int ss_i, ss_found = 0;
+        if (ss_arr != 0 && ss_actor != 0 && ss_prev != 0 && ss_actor != ss_prev) {
+            for (ss_i = 0; ss_i < ss_n && ss_i < 4; ss_i++) {
+                gpr ss_e = ss_arr + (gpr)ss_i * 0x2F0;
+                if (MEM_BU(0x0, ss_e) != 0 && (gpr)(int32_t)MEM_W(0x4, ss_e) == ss_actor) ss_found = 1;
+            }
+        }
+        if (ss_found) {
+            gpr ss_a0 = ctx->r4;
+            for (ss_i = 0; ss_i < ss_n && ss_i < 4; ss_i++) {
+                ss_tb_set(2 + ss_i, MEM_BU(0x2C1, ss_arr + (gpr)ss_i * 0x2F0));
+            }
+            ss_tb_set(1, (uint32_t)ss_prev);
+            ss_tb_set(0, 1);
+            ctx->r4 = ss_actor;
+            func_global_asm_8067B100(rdram, ctx);
+            ctx->r4 = ss_a0;
+        }
+    }
+}"""
+
+[[patches.hook]]
+func = "func_global_asm_806836D0"
+before_vram = 0x8068373C
+text = "ctx->r9 += (gpr)MEM_BU(0x0, (int32_t)0x807FC929) * 0x34; /* D_807FD610[cc_player_index] */"
+
+[[patches.hook]]
+func = "func_global_asm_806836D0"
+before_vram = 0x80683798
+text = "ctx->r9 += (gpr)MEM_BU(0x0, (int32_t)0x807FC929) * 0x34; /* D_807FD610[cc_player_index] */"
+
+[[patches.hook]]
+func = "func_global_asm_806836D0"
+before_vram = 0x80683A44
+text = "ctx->r2 += (gpr)MEM_BU(0x0, (int32_t)0x807FC929) * 0x2F0; /* character_change_array[cc_player_index] */"
+
+[[patches.hook]]
+func = "func_global_asm_806836D0"
+before_vram = 0x80683A6C
+text = """{
+    extern void ss_tb_set(int, uint32_t);
+    extern uint32_t ss_tb_get(int);
+    if (ss_tb_get(0)) {
+        uint8_t ss_n = MEM_BU(0x0, (int32_t)0x807FC928);
+        gpr ss_arr = (gpr)(int32_t)MEM_W(0x0, (int32_t)0x807FC924);
+        gpr ss_a0 = ctx->r4;
+        gpr ss_v0 = ctx->r2;
+        int ss_i;
+        ctx->r4 = (gpr)(int32_t)ss_tb_get(1);
+        func_global_asm_8067B100(rdram, ctx);
+        for (ss_i = 0; ss_i < ss_n && ss_i < 4; ss_i++) {
+            MEM_B(0x2C1, ss_arr + (gpr)ss_i * 0x2F0) = (int8_t)ss_tb_get(2 + ss_i);
+        }
+        ctx->r4 = ss_a0;
+        ctx->r2 = ss_v0;
+        ss_tb_set(0, 0);
+    }
+}"""
+
+# --- Players 2-4 collect into the SHARED save record (2026-11-01) ---
+#
+# func_global_asm_806F833C (HUD setup, hud.c:140-290; run at map load and again whenever the
+# counters are rebuilt, e.g. after a Kong swap) points each player's counters at their OWN
+# PlayerProgress record: coloured bananas (item 0), coins (1), instrument ammo (7) and golden
+# bananas (8) at D_global_asm_807FC950[p].character_progress[kong] (hud.c:161-162). Pickups are
+# credited through those pointers (changeCollectableCount), but only record 0 is loaded and saved,
+# and Adventure co-op shares progress through record 0. A golden banana collected by player 2
+# therefore set its collected flag while its count went into an unsaved record. At the single exit
+# (both paths meet at L_806F8A48; the HUD array is D_global_asm_80754280, 0x2D0 bytes per player,
+# 0x30 per item, actual_count_pointer at +0; PlayerProgress is 0x306 bytes - the 774x multiply in
+# func_global_asm_80709464), repoint any of those four counters that lands inside record p back by
+# p records. Adventure only (game_mode or game_mode_copy == 6), Kong Battle maps excluded (107, 109,
+# 190, 192: their per-player records are correct). The medal threshold that reads the collector's
+# record is fixed in the changeCollectableCount patch (patches_ui.c).
+[[patches.hook]]
+func = "func_global_asm_806F833C"
+before_vram = 0x806F8A48
+text = """{
+    uint8_t ss_n = MEM_BU(0x0, (int32_t)0x807FC928); /* cc_number_of_players */
+    int32_t ss_map = MEM_W(0x0, (int32_t)0x8076A0A8); /* current_map */
+    uint8_t ss_gm = MEM_BU(0x0, (int32_t)0x80755318); /* game_mode */
+    uint8_t ss_gmc = MEM_BU(0x0, (int32_t)0x80755314); /* game_mode_copy */
+    if (ss_n >= 2 && ss_n <= 4 && (ss_gm == 6 || ss_gmc == 6)
+            && ss_map != 107 && ss_map != 109 && ss_map != 190 && ss_map != 192) {
+        gpr ss_hud = (gpr)(int32_t)MEM_W(0x0, (int32_t)0x80754280);
+        static const int ss_items[4] = { 0, 1, 7, 8 };
+        int ss_p, ss_k;
+        for (ss_p = 1; ss_hud != 0 && ss_p < ss_n; ss_p++) {
+            uint32_t ss_rec = 0x807FC950u + (uint32_t)ss_p * 0x306u;
+            for (ss_k = 0; ss_k < 4; ss_k++) {
+                gpr ss_slot = ss_hud + (gpr)ss_p * 0x2D0 + (gpr)ss_items[ss_k] * 0x30;
+                uint32_t ss_ptr = (uint32_t)MEM_W(0x0, ss_slot);
+                if (ss_ptr >= ss_rec && ss_ptr < ss_rec + 0x306u) {
+                    MEM_W(0x0, ss_slot) = (int32_t)(ss_ptr - (uint32_t)ss_p * 0x306u);
+                }
+            }
+        }
+    }
+}"""
+
+# --- Troff 'n' Scoff: the hippo feeds whoever is standing at it, not player 1 (2026-11-01) ---
+#
+# Symptom (user, 3P): the pad for feeding bananas to the hippo does nothing.
+#
+# The hippo's behaviour func_global_asm_806BE09C (code_C2A90.c:93-...; 0x5D8 bytes, too large to
+# reproduce) is entirely player 1: it starts feeding when its pad trigger's type-3 message arrives
+# (func_global_asm_806BDD90), takes the amount from func_global_asm_806F8AD4(0, 0) (player 1's
+# coloured-banana counter), spends it with changeCollectableCount(0, 0, -1), credits
+# character_progress[current_character_index[0]] (player 1's Kong), and points gPlayerPointer's
+# camera. With player 1's Kong holding no bananas for the level, the pad does nothing whoever
+# stands on it.
+#
+# Same shape as the Tag Barrel fix: for the duration of this tick, make the player standing nearest
+# the hippo "player 1" in the three ways the body reaches player 1 - gPlayerPointer, that player's
+# Kong in current_character_index[0], and the HUD array base D_global_asm_80754280 moved to their
+# record (so player 0's counter IS theirs; after the 806F833C hook above it points at record 0, the
+# shared progress) - and put all three back at the single exit (epilogue at 0x806BE664, not a delay
+# slot; jr $ra at 0x806BE66C). Nearest by x/z (Actor +0x7C/+0x84). Player 1 nearest, or one player,
+# runs vanilla. Adventure only, Kong Battle maps excluded. Scratch slots 8-11 (ss_tb_*).
+[[patches.hook]]
+func = "func_global_asm_806BE09C"
+before_vram = 0x806BE09C
+text = """{
+    extern void ss_tb_set(int32_t, uint32_t);
+    uint8_t ss_n = MEM_BU(0x0, (int32_t)0x807FC928);
+    int32_t ss_map = MEM_W(0x0, (int32_t)0x8076A0A8);
+    uint8_t ss_gm = MEM_BU(0x0, (int32_t)0x80755318);
+    uint8_t ss_gmc = MEM_BU(0x0, (int32_t)0x80755314);
+    ss_tb_set(8, 0);
+    if (ss_n >= 2 && ss_n <= 4 && (ss_gm == 6 || ss_gmc == 6)
+            && ss_map != 107 && ss_map != 109 && ss_map != 190 && ss_map != 192) {
+        gpr ss_arr = (gpr)(int32_t)MEM_W(0x0, (int32_t)0x807FC924);  /* character_change_array */
+        gpr ss_self = (gpr)(int32_t)MEM_W(0x0, (int32_t)0x807FBB40); /* gCurrentActorPointer: the hippo */
+        gpr ss_hud = (gpr)(int32_t)MEM_W(0x0, (int32_t)0x80754280);  /* HUD array */
+        int ss_i, ss_best = -1;
+        float ss_bd = 0.0f;
+        union { uint32_t u; float f; } ss_a, ss_b;
+        if (ss_arr != 0 && ss_self != 0 && ss_hud != 0) {
+            for (ss_i = 0; ss_i < ss_n && ss_i < 4; ss_i++) {
+                gpr ss_e = ss_arr + (gpr)ss_i * 0x2F0;
+                gpr ss_pl = (gpr)(int32_t)MEM_W(0x4, ss_e);
+                float ss_dx, ss_dz, ss_d;
+                if (MEM_BU(0x0, ss_e) == 0 || ss_pl == 0) continue;
+                ss_a.u = (uint32_t)MEM_W(0x7C, ss_pl); ss_b.u = (uint32_t)MEM_W(0x7C, ss_self); ss_dx = ss_a.f - ss_b.f;
+                ss_a.u = (uint32_t)MEM_W(0x84, ss_pl); ss_b.u = (uint32_t)MEM_W(0x84, ss_self); ss_dz = ss_a.f - ss_b.f;
+                ss_d = ss_dx * ss_dx + ss_dz * ss_dz;
+                if (ss_best < 0 || ss_d < ss_bd) { ss_best = ss_i; ss_bd = ss_d; }
+            }
+        }
+        if (ss_best > 0) {
+            gpr ss_pl = (gpr)(int32_t)MEM_W(0x4, ss_arr + (gpr)ss_best * 0x2F0);
+            ss_tb_set(9, (uint32_t)MEM_W(0x0, (int32_t)0x807FBB4C));         /* gPlayerPointer */
+            ss_tb_set(10, (uint32_t)MEM_BU(0x0, (int32_t)0x8074E77C));       /* current_character_index[0] */
+            ss_tb_set(11, (uint32_t)ss_hud);
+            ss_tb_set(8, 1);
+            MEM_W(0x0, (int32_t)0x807FBB4C) = (int32_t)ss_pl;
+            MEM_B(0x0, (int32_t)0x8074E77C) = (int8_t)MEM_BU(0x0, (int32_t)(0x8074E77C + ss_best));
+            MEM_W(0x0, (int32_t)0x80754280) = (int32_t)(ss_hud + (gpr)ss_best * 0x2D0);
+        }
+        /* Probe (2026-11-01): what this tick of the hippo sees - its message queue (drained into
+         * D_global_asm_807FBB70 before the behaviour runs: count u8 at +0x254 = 0x807FBDC4,
+         * types s32[] at +0x258, payload pointers at +0x278 with the value at +2; the feed request
+         * is type 3 value 1), who is "player 1" for it, the banana count it would feed from (player
+         * 0's coloured-banana counter, item 0 at the HUD base), and its control_state (+0x154).
+         * Logged when a message is queued or the state changes, plus every 300 ticks, so silence
+         * means the hook is not running. */
+        {
+            extern void ss_log_hippo(int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t);
+            extern uint32_t ss_tb_get(int32_t);
+            uint8_t ss_msgs = MEM_BU(0x0, (int32_t)0x807FBDC4);
+            int32_t ss_t0 = -1, ss_v0 = -1, ss_cb = -1;
+            uint8_t ss_state = (ss_self != 0) ? MEM_BU(0x154, ss_self) : 0xFF;
+            uint32_t ss_calls = ss_tb_get(13) + 1;
+            gpr ss_hud_now = (gpr)(int32_t)MEM_W(0x0, (int32_t)0x80754280);
+            ss_tb_set(13, ss_calls);
+            if (ss_msgs > 0) {
+                gpr ss_m = (gpr)(int32_t)MEM_W(0x0, (int32_t)0x807FBDE8); /* unk278[0] */
+                ss_t0 = MEM_W(0x0, (int32_t)0x807FBDC8);                  /* unk258[0] */
+                ss_v0 = (ss_m != 0) ? (int32_t)(int16_t)MEM_H(0x2, ss_m) : -1;
+            }
+            if (ss_hud_now != 0) {
+                gpr ss_ptr = (gpr)(int32_t)MEM_W(0x0, ss_hud_now);
+                ss_cb = (ss_ptr != 0) ? (int32_t)MEM_HU(0x0, ss_ptr) : -1;
+            }
+            if (ss_msgs > 0 || ss_state != ss_tb_get(12) || (ss_calls % 300) == 0) {
+                ss_tb_set(12, ss_state);
+                ss_log_hippo(ss_map, ss_n, ss_best, ss_msgs, ss_t0, ss_v0, ss_cb, ss_state, (int32_t)ss_calls);
+            }
+        }
+    }
+}"""
+
+[[patches.hook]]
+func = "func_global_asm_806BE09C"
+before_vram = 0x806BE664
+text = """{
+    extern void ss_tb_set(int32_t, uint32_t);
+    extern uint32_t ss_tb_get(int32_t);
+    if (ss_tb_get(8)) {
+        MEM_W(0x0, (int32_t)0x807FBB4C) = (int32_t)ss_tb_get(9);
+        MEM_B(0x0, (int32_t)0x8074E77C) = (int8_t)ss_tb_get(10);
+        MEM_W(0x0, (int32_t)0x80754280) = (int32_t)ss_tb_get(11);
+        ss_tb_set(8, 0);
+    }
+}"""
+
+# --- Probe: which prop-script condition keeps Scoff's feeding pad shut (2026-11-01) ---
+#
+# The hippo never gets its type-3 message and no trigger zone fires on map 42, so the sender is
+# a prop script (the only remaining type-passing senders are 8063FA48 executions). This logs
+# every condition evaluated by func_global_asm_8063EA14 on map 42, deduplicated in
+# ss_log_propcond (recomp_api.cpp), with the players standing on that prop.
+#
+# Placement, from RecompiledFuncs/funcs_33.c: 0x8063FA1C is the label every case converges on
+# (93 branches to FA18/FA1C), and N64Recomp emits a hook after its label, so it sees all paths.
+# There $s0 still holds arg0 (the PropScriptInstruction*, set at 0x8063EA44 and only reloaded
+# at this very instruction), $t1 holds the raw result before the 0x8000 negate is applied, and
+# arg2 (prop id) is at 0x80($sp) (stored at 0x8063EA28). Instruction layout {u16 op; s16 a[3]}.
+# Runs at any player count on purpose: a single-player walk onto the pad is the baseline.
+#
+# 2026-11-01 run: found the hippo cause (condition 0x06(9) = func_global_asm_8064F358, patched in
+# patches_ui.c). Map 7 (Jungle Japes) added for the dark tunnel: the scripts there set/clear
+# player 1's PaaD->unk1F0 flags (opcodes 0x5F/0x3B, including the dark-area bit that turns on
+# the camera-carried light) and step chunk lights (0x57/0x62), so the conditions that fire as a
+# player walks in - in 1P and in splitscreen - show which script runs the tunnel's lighting.
+[[patches.hook]]
+func = "func_global_asm_8063EA14"
+before_vram = 0x8063FA1C
+text = """{
+    extern void ss_log_propcond(int32_t, int32_t, int32_t, uint32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t);
+    int32_t ss_map = MEM_W(0x0, (int32_t)0x8076A0A8);
+    if (ss_map == 42 || ss_map == 7) {
+        uint8_t ss_n = MEM_BU(0x0, (int32_t)0x807FC928);
+        gpr ss_arr = (gpr)(int32_t)MEM_W(0x0, (int32_t)0x807FC924);
+        gpr ss_ins = ctx->r16;
+        int16_t ss_prop = (int16_t)MEM_W(0x80, ctx->r29);
+        int32_t ss_on = 0, ss_lk = 0;
+        int ss_i;
+        for (ss_i = 0; ss_arr != 0 && ss_i < ss_n && ss_i < 4; ss_i++) {
+            gpr ss_e = ss_arr + (gpr)ss_i * 0x2F0;
+            gpr ss_pl = (gpr)(int32_t)MEM_W(0x4, ss_e);
+            if (MEM_BU(0x0, ss_e) == 0 || ss_pl == 0) continue;
+            if (MEM_H(0x10C, ss_pl) == ss_prop) ss_on |= 1 << ss_i;
+            if (MEM_BU(0x110, ss_pl) != 0) ss_lk |= 1 << ss_i;
+        }
+        ss_log_propcond(ss_map, (int32_t)ss_n, (int32_t)ss_prop, (uint32_t)ss_ins,
+                        (int32_t)MEM_HU(0x0, ss_ins), (int32_t)MEM_H(0x2, ss_ins),
+                        (int32_t)MEM_H(0x4, ss_ins), (int32_t)MEM_H(0x6, ss_ins),
+                        (int32_t)(ctx->r9 & 0xFF), ss_on, ss_lk);
+    }
+}"""
+
+# --- Battle arenas: player 1 falling is a knock-out, not the end of the arena (2026-11-01) ---
+#
+# User: "For player 2 and 3, when you die during beaver bash, their screens go black, but if player 1
+# does, the bash ends." The arena controller func_bonus_80024E38 (bonus/code_0.c:478-482) fails the
+# arena itself when `gPlayerPointer->control_state == 0x39` - gPlayerPointer is permanently player 1
+# - so player 1's fall ends it before player 1's own death sequence (func_global_asm_80712830 ->
+# ss_coop_death, patches_ui.c) can knock them out. Players 2-3 never reach this test, which is why
+# only they were knocked out. Recompiled: 0x80025038 lw $t5 = gPlayerPointer, 0x80025040 lbu $t6 =
+# control_state, 0x80025044 bnel $t6, $at(0x39). Before the branch, if $t6 is 0x39 and the patch
+# says another player is still in (ss_arena_p1_fall_is_knockout), hand the branch a non-0x39 value:
+# the controller carries on and player 1's own death sequence knocks them out. The patch function
+# is called with the whole register context saved and restored around it. The 0x80025074 skip path
+# is the vanilla "not fallen" path.
+[[patches.hook]]
+func = "func_bonus_80024E38"
+before_vram = 0x80025044
+text = """{
+    if ((int32_t)ctx->r14 == 0x39) {
+        extern void ss_arena_p1_fall_is_knockout(uint8_t* rdram, recomp_context* ctx);
+        recomp_context ss_saved = *ctx;
+        int32_t ss_keep;
+        ss_arena_p1_fall_is_knockout(rdram, ctx);
+        ss_keep = (int32_t)ctx->r2;
+        *ctx = ss_saved;
+        if (ss_keep) {
+            ctx->r14 = 0;
+        }
+    }
+}"""
+
+# --- Camera roll eases for EVERY player's camera, not just player 1's (2026-11-01) ---
+#
+# Symptom (user, 3P): player 2's view is tilted slightly off horizontal, starting partway into
+# Jungle Japes; player 3 is fine. The ev=camroll probe (patches_ui.c ss_cam_probe) measured it:
+# player 2's up vector held at (-197, 976, 63)/1000 - a constant ~12.5 degree roll - for 90+
+# consecutive samples, with both the camera's and the Kong's z_rotation 0.
+#
+# The up vector comes from the CAMERA actor's x_rotation (func_global_asm_8061DBD4 tail,
+# patches_interpolation.c: *arg8 = cos(x_rotation), *arg7/*arg9 = sin(x_rotation) * view dir).
+# func_global_asm_8068BBF8 (code_8F4B0.c:704-747) eases that x_rotation toward a lean while the
+# tracked Kong is turning or swinging (control states 7-0x14, 0x4F, 0x63 vine, 0x69, 0x6D) and
+# back toward 0 otherwise - but only inside `if (gPlayerPointer == CaaD->unk0)`. gPlayerPointer is
+# permanently player 1, so every other camera skips the whole block: once its roll is non-zero
+# nothing ever eases it back, and it latches. (Player 2 had just been riding vines, state 0x63.)
+#
+# Recompiled: 0x8068BDD8 `lw $t2, gPlayerPointer`, 0x8068BDDC `lw $a0, 0x0($t1)` (CaaD->unk0),
+# 0x8068BDE4 `bnel $t2, $a0, L_8068C074` (skip to return); $t2 is not read again after it. Before
+# the branch, when the tracked actor is ANY player's Kong, make $t2 equal it, so the block runs
+# for that player's own camera. Galleon's ship maps (current_map 0x1F / 0x33, tested next at
+# 0x8068BDF0-FC) are left player-1-only: that path advances the shared sway clock
+# D_global_asm_807FC624 and plays the creak sounds, which would run N times a frame. The block
+# reads only the tracked actor and the camera's own yaw, never gPlayerPointer. Gated on
+# cc_number_of_players >= 2.
+[[patches.hook]]
+func = "func_global_asm_8068BBF8"
+before_vram = 0x8068BDE0
+text = """{
+    uint8_t ss_n = MEM_BU(0x0, (int32_t)0x807FC928); /* cc_number_of_players */
+    if (ss_n >= 2 && ctx->r10 != ctx->r4 && ctx->r4 != 0) {
+        int32_t ss_map = MEM_W(0x0, (int32_t)0x8076A0A8); /* current_map */
+        if (ss_map != 0x1F && ss_map != 0x33) {
+            gpr ss_arr = (gpr)(int32_t)MEM_W(0x0, (int32_t)0x807FC924); /* character_change_array */
+            int ss_i;
+            for (ss_i = 0; ss_arr != 0 && ss_i < ss_n && ss_i < 4; ss_i++) {
+                if ((gpr)(int32_t)MEM_W(0x4, ss_arr + (gpr)ss_i * 0x2F0) == ctx->r4) {
+                    ctx->r10 = ctx->r4;
+                    break;
+                }
+            }
+        }
+    }
+}"""
+
+# --- Camera re-init: use the player's OWN index, not the caller's literal (2026-10-26) ---
+#
+# func_global_asm_8061EB04(player, index) re-initialises `player`'s camera and stores `index` as
+# the camera's owner index CaaD->unkFB (sb at 0x8061EB50), which from then on selects the
+# character_change_array slot the camera writes its view into and whose stick drives it. Vanilla
+# callers pass PaaD->unk1A4 (code_CC800.c:618, code_D78D0.c:2890), but the Tag Barrel exit
+# (func_global_asm_806836D0, `or $a1, $zero, $zero` in the delay slot at 0x80683A28) and
+# code_D78D0.c:3922 pass a literal 0. When player 2 used the barrel, player 2's camera became
+# owner 0 and wrote into player 1's view slot. Both reads of the index come from 0x5F($sp)
+# (0x8061EB44, 0x8061ECCC; a1 spilled to 0x5C at 0x8061EB18), and $v1 still holds the player's
+# PaaD (lw 0x174($a0) at 0x8061EB1C), so substitute PaaD->unk1A4 before the first read. A no-op
+# for every caller that already passes the right index; gated on splitscreen.
+[[patches.hook]]
+func = "func_global_asm_8061EB04"
+before_vram = 0x8061EB44
+text = "if (MEM_BU(0x0, (int32_t)0x807FC928) >= 2) { MEM_B(0x5F, ctx->r29) = MEM_BU(0x1A4, ctx->r3); }"

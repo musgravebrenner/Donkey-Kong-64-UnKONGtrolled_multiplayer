@@ -781,6 +781,10 @@ extern f32 func_global_asm_80612D10(f32 arg0);
 #define GPACK_RGBA32(r, g, b, a) (((u8)(r) << 0x18) | ((u8)(g) << 0x10) | ((u8)(b) << 0x8) | (u8)(a))
 extern u8 skip_interpolation;
 extern u8 skip_persp_interp;
+/* @recomp: The render loop's current viewport index (variables.h:28). Stored by
+ * func_global_asm_8062BF24 immediately before each per-viewport pass; always 0 in
+ * single player. Needed so the skybox draws into the right half in splitscreen. */
+extern u8 cc_player_index;
 
 // @recomp: Render skybox blend
 RECOMP_PATCH Gfx* func_global_asm_80704B20(Gfx* dl, f32 arg1, f32 arg2, Mtx* arg3, u8 arg4, u8 arg5, u8 arg6, s8 arg7, f32 arg8) {
@@ -801,7 +805,8 @@ RECOMP_PATCH Gfx* func_global_asm_80704B20(Gfx* dl, f32 arg1, f32 arg2, Mtx* arg
     temp_f2 = -(256.0f - (func_global_asm_80612D10(arg2) * 300.0f)) - 80.0f;
     var_v1 = D_global_asm_807F5D10->CaaD;
     if (arg4 == 5) {
-        temp_f2 += ((0.08 * character_change_array->unk2CA) - 75.0);
+        /* @recomp: Splitscreen - per-viewport, see the note on the gSPViewport below. */
+        temp_f2 += ((0.08 * character_change_array[cc_player_index].unk2CA) - 75.0);
     }
     switch (arg6) {
         case 0:
@@ -856,16 +861,39 @@ RECOMP_PATCH Gfx* func_global_asm_80704B20(Gfx* dl, f32 arg1, f32 arg2, Mtx* arg
     gEXMatrixGroup(dl++, MTXTAG_SKYBOXBLEND, G_EX_INTERPOLATE_SIMPLE, G_EX_NOPUSH, G_MTX_PROJECTION, G_EX_COMPONENT_INTERPOLATE, G_EX_COMPONENT_INTERPOLATE, G_EX_COMPONENT_INTERPOLATE, G_EX_COMPONENT_INTERPOLATE, G_EX_COMPONENT_INTERPOLATE, G_EX_COMPONENT_SKIP, G_EX_COMPONENT_INTERPOLATE, G_EX_ORDER_LINEAR, G_EX_EDIT_NONE, G_EX_ASPECT_STRETCH, G_EX_COMPONENT_SKIP, G_EX_COMPONENT_AUTO);
     gSPMatrix(dl++, &D_2000080, G_MTX_NOPUSH | G_MTX_LOAD | G_MTX_PROJECTION);
     gSPMatrix(dl++, &D_2000180, G_MTX_NOPUSH | G_MTX_LOAD | G_MTX_MODELVIEW);
-    gSPViewport(dl++, osVirtualToPhysical(&character_change_array->unk250[D_global_asm_807444FC]));
+    /* @recomp: Splitscreen - use THIS viewport's rect, not player 0's.
+     *
+     * The skybox renderer overrides the viewport and scissor that its caller
+     * func_global_asm_8062C29C just set up per player (code_2F550.c:838-839, which
+     * correctly indexes character_change_array[cc_player_index]) - and never restores
+     * them. `character_change_array->` is character_change_array[0]: the array is
+     * malloc'd as cc_number_of_players * sizeof(CharacterChange) (code_CC800.c:135).
+     * Vanilla does the same (it only ever has one viewport when the sky draws, since
+     * func_global_asm_8070835C gates the whole skybox on cc_number_of_players < 2), so
+     * this is not a port mistake - but once that gate is lifted for splitscreen (see the
+     * func_global_asm_8070835C hook in us.toml) it becomes two bugs at once: the sky
+     * draws only into player 1's half, and because nothing restores them, the projection
+     * matrices and world geometry that func_global_asm_8062C29C emits immediately after
+     * (code_2F550.c:847-850) are rendered into player 1's rect too - so every viewport
+     * after the first is corrupted.
+     *
+     * cc_player_index is the render loop's current viewport index, stored by
+     * func_global_asm_8062BF24 immediately before each func_global_asm_8062C29C call and
+     * not modified during the pass. In single player and in shared-camera multiplayer it
+     * is always 0, making this bit-identical to the original. */
+    gSPViewport(dl++, osVirtualToPhysical(&character_change_array[cc_player_index].unk250[D_global_asm_807444FC]));
     gDPSetScissor(dl++, G_SC_NON_INTERLACE,
-        character_change_array->unk270[0],
-        character_change_array->unk270[1],
-        character_change_array->unk270[2],
-        character_change_array->unk270[3]
+        character_change_array[cc_player_index].unk270[0],
+        character_change_array[cc_player_index].unk270[1],
+        character_change_array[cc_player_index].unk270[2],
+        character_change_array[cc_player_index].unk270[3]
     );
     temp_t2 = D_global_asm_80754ED8[arg4]->unk22;
     guTranslateF(spE4, 0.0f, -temp_t2, 0.0f);
-    func_global_asm_80612CA0(spA4, ((s32) (((0x1000 - character_change_array->unk2CC) & 0xFFF) * 0x168) / 4096));
+    /* @recomp: Splitscreen - the sky's yaw must follow THIS viewport's camera, not player
+     * 0's, or every other player's sky stays locked to player 1's heading as they turn.
+     * unk2CC is a 0x1000-unit angle (the * 0x168 / 4096 converts it to degrees). */
+    func_global_asm_80612CA0(spA4, ((s32) (((0x1000 - character_change_array[cc_player_index].unk2CC) & 0xFFF) * 0x168) / 4096));
     guMtxCatF(spE4, spA4, spE4);
     guTranslateF(spA4, 160.0f, temp_t2 + temp_f2, 0.0f);
     guMtxCatF(spE4, spA4, spE4);

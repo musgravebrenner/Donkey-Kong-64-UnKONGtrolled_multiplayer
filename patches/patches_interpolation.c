@@ -58,6 +58,8 @@ void set_sprite_interpolation_state(void) {
     }
 }
 
+extern u8 cc_player_index;
+
 Gfx *handle_interpolation(Gfx * dl, interpolationIDs id, u8 decrement) {
     skipInterpHandler(&interpolation_disable_timer, &skip_interpolation, decrement);
     skipInterpHandler(&persp_interpolation_disable_timer, &skip_persp_interp, decrement);
@@ -65,6 +67,12 @@ Gfx *handle_interpolation(Gfx * dl, interpolationIDs id, u8 decrement) {
         // Skip interpolation for Arcade/Jetpac
         skip_interpolation = TRUE;
         skip_persp_interp = TRUE;
+    }
+    /* @recomp: Splitscreen - same per-viewport tag separation as the model
+     * matrices; without it both viewports share one camera-projection tag and
+     * RT64 blends the two projections together. See MTXTAG_VIEWPORT_STRIDE. */
+    if (id != 0) {
+        id = (interpolationIDs)((u32)id + (u32)cc_player_index * MTXTAG_VIEWPORT_STRIDE);
     }
     if (id != 0) {
         if (skip_interpolation || skip_persp_interp) {
@@ -83,6 +91,33 @@ Gfx *handle_interpolation(Gfx * dl, interpolationIDs id, u8 decrement) {
     return dl;
 }
 
+/* @recomp: Splitscreen - scope a Tag Barrel cutscene to the occupant's camera (2026-10-26).
+ *
+ * Symptom (user): one player enters a Tag Barrel and BOTH viewports go into the Kong-selection
+ * scene; the other player sees the barrel interior from a strange angle, and after the occupant
+ * leaves, the other player's camera is broken on DK Isles.
+ *
+ * Cause. playCutscene (below) takes no camera: it sets globals - is_cutscene_active = 1, focus
+ * D_global_asm_807F5CE8, the camera bank and its clock - and every ACTOR_CAMERA's tick
+ * (func_global_asm_8068BBF8 -> this function) does `switch (is_cutscene_active)`, a GLOBAL test.
+ * So with one camera per player, every camera ran the barrel's camera bank (and advanced the
+ * cutscene clock, so it ran N x fast), and whichever reached the end first took the
+ * end-of-cutscene path. At exit only the occupant's camera is re-initialised
+ * (func_global_asm_8061EB04), so the other one was left on the barrel bank's state. The
+ * unmatched func_global_asm_80622B24 that case 1 calls also reads is_cutscene_active itself
+ * (0x80622B6C, 0x80622C2C, 0x8062312C), so only flipping the switch value would not do.
+ *
+ * Fix: playCutscene records the occupant's camera when the cutscene belongs to a Tag Barrel; any
+ * OTHER camera then ticks with is_cutscene_active reading 0, i.e. as a normal follow camera,
+ * via a re-entrant call so the body below stays exactly as it was (it has several early
+ * returns). global_properties_bitfield 0x2000 (set by playCutscene, toggled by case 0) is
+ * restored so the non-target camera cannot eat the target camera's snap. The scope retires
+ * itself when the cutscene ends or any later cutscene spawns a new controller
+ * (D_global_asm_807F5D0C changes). Gated on cc_number_of_players >= 2. */
+Actor *ss_cs_cam = NULL;
+Actor *ss_cs_ctrl = NULL;
+static u8 ss_cs_reenter = 0;
+
 RECOMP_PATCH void func_global_asm_8061DBD4(Actor* arg0, f32* arg1, f32* arg2, f32* arg3, f32* arg4, f32* arg5, f32* arg6, f32* arg7, f32* arg8, f32* arg9) {
     CameraPaad* AAD;
     OSTime temp_v0_9;
@@ -95,6 +130,36 @@ RECOMP_PATCH void func_global_asm_8061DBD4(Actor* arg0, f32* arg1, f32* arg2, f3
     s32 var_s1;
     u16 temp_t0;
     f32 temp_f20;
+
+    /* @recomp: Splitscreen - see ss_cs_cam above. */
+    if (!ss_cs_reenter && (cc_number_of_players >= 2) && (is_cutscene_active == 1) &&
+            (ss_cs_cam != NULL) && (D_global_asm_807F5D0C == ss_cs_ctrl) && (arg0 != ss_cs_cam)) {
+        u8 ss_saved = is_cutscene_active;
+        u32 ss_snap = global_properties_bitfield & 0x2000;
+        /* The camera-data set as well, not just the flag. playCutscene points
+         * D_global_asm_807476FC at the CUTSCENE file's camera data (&D_global_asm_807F5B10[1]
+         * when arg2 & 4; the barrel passes 0xC), while a normal camera's fixed-zone lookups
+         * index the MAP's (&D_global_asm_807F5B10[0], which func_global_asm_8061EB04 restores on
+         * camera init at 0x8061EB20-0x8061EB38). The first build of this wrapper flipped only
+         * is_cutscene_active, so the other player's camera ran the normal path into
+         * func_global_asm_80622B24 -> func_global_asm_8061F53C (its zone walker, gated on
+         * CaaD->unkEF, 0x80622FA8) and read the barrel's table with a map index:
+         * EXCEPTION_ACCESS_VIOLATION at DK64Recompiled.exe+0x173984, the `lh $t7, 0x10($s0)` at
+         * 0x8061F764, every time either player entered a barrel. Vanilla never runs a normal
+         * camera while a cutscene bank is installed, which is why it never mattered there. */
+        CutsceneBank *ss_bank = D_global_asm_807476FC;
+        D_global_asm_807476FC = &D_global_asm_807F5B10[0];
+        is_cutscene_active = 0;
+        ss_cs_reenter = 1;
+        func_global_asm_8061DBD4(arg0, arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8, arg9);
+        ss_cs_reenter = 0;
+        D_global_asm_807476FC = ss_bank;
+        if (is_cutscene_active == 0) {
+            is_cutscene_active = ss_saved;
+        }
+        global_properties_bitfield = (global_properties_bitfield & ~0x2000) | ss_snap;
+        return;
+    }
 
     AAD = arg0->AAD_as_array[0];
     temp_v0 = AAD->unk0;
@@ -219,8 +284,8 @@ RECOMP_PATCH void func_global_asm_8061DBD4(Actor* arg0, f32* arg1, f32* arg2, f3
                         D_global_asm_807F5CF0++;
                         if (D_global_asm_807476FC->camera_bank[D_global_asm_807476F4].point_count < D_global_asm_807F5CF0) {
                             if (D_global_asm_807F5CF4 & 0x10) {
-                                if ((gPlayerPointer->unk6A & 0x100) == 0) {
-                                    gPlayerPointer->unk6A |= 0x100;
+                                if ((temp_v0->unk6A & 0x100) == 0) {
+                                    temp_v0->unk6A |= 0x100;
                                 }
                             } else {
                                 func_global_asm_8061D4E4(arg0);
@@ -251,14 +316,24 @@ RECOMP_PATCH void func_global_asm_8061DBD4(Actor* arg0, f32* arg1, f32* arg2, f3
                                     }
                                     func_global_asm_8061D4E4(arg0);
                                     AAD->unkAC &= ~0x40000;
+                                    /* @recomp: Splitscreen - each camera must
+                                     * reposition relative to ITS OWN player at
+                                     * cutscene end, not to player 0. temp_v0 is
+                                     * AAD->unk0, this camera's owner actor, set at
+                                     * the top of this function; gPlayerPointer is
+                                     * written once ever (code_CC800.c:144, inside
+                                     * the i == 0 branch) and so is always player 1.
+                                     * With several cameras it made every viewport
+                                     * snap its distance, angle and height to
+                                     * player 1's position. */
                                     if ((AAD->unkF3 != 0xB) && (AAD->unkF3 != 3)) {
-                                        temp_f14_5 = gPlayerPointer->position.f[1];
+                                        temp_f14_5 = temp_v0->position.f[1];
                                         AAD->unk70 = temp_f14_5;
                                         AAD->unk6C = temp_f14_5;
-                                        AAD->unkA0 = _sqrtf(SQ(*arg3 - gPlayerPointer->position.f[2]) + SQ(*arg1 - gPlayerPointer->position.f[0]));
+                                        AAD->unkA0 = _sqrtf(SQ(*arg3 - temp_v0->position.f[2]) + SQ(*arg1 - temp_v0->position.f[0]));
                                         AAD->unkA4 = AAD->unkA0;
-                                        AAD->unkB2 = func_global_asm_80665DE0(gPlayerPointer->position.f[0], gPlayerPointer->position.f[2], *arg1, *arg3);
-                                        temp_f14_5 = *arg2 - gPlayerPointer->position.f[1];
+                                        AAD->unkB2 = func_global_asm_80665DE0(temp_v0->position.f[0], temp_v0->position.f[2], *arg1, *arg3);
+                                        temp_f14_5 = *arg2 - temp_v0->position.f[1];
                                         AAD->unkB8 = temp_f14_5;
                                         arg0->distance_from_floor = temp_f14_5;
                                         AAD->unk84 = *arg1;
@@ -478,6 +553,8 @@ extern s32 func_global_asm_8068A3A0(s32 arg0, u32 *arg1);
 extern f32 func_global_asm_8065D0FC(f32 arg0);
 extern void func_global_asm_8068A404(Actor *arg0, s32 arg1, s32 arg2);
 
+void ss_pause_update(void); /* patches_ui.c - personal pause, called at the end of the LOD handler below */
+
 // @recomp: LOD Handler
 RECOMP_PATCH void func_global_asm_8068A508(void) {
     PlayerAdditionalActorData *PaaD;
@@ -532,6 +609,10 @@ RECOMP_PATCH void func_global_asm_8068A508(void) {
             }
         }
     }
+    /* @recomp: Splitscreen - personal pause menus (patches_ui.c). This runs once per frame in
+     * the game update (code_450.c:430), after the actor pass, which is where the pause logic
+     * has to live: LEAVE GAME requests a map change. */
+    ss_pause_update();
 }
 
 Gfx *func_menu_80030340(Actor *actor, s32 arg1, Gfx *dl, s32 arg3);
@@ -1397,6 +1478,29 @@ RECOMP_PATCH s32 playCutscene(Actor *arg0, s16 arg1, u8 arg2) {
         gLastSpawnedActor->noclip_byte = 1;
     } else {
         return 0;
+    }
+
+    /* @recomp: Splitscreen - if this cutscene belongs to a Tag Barrel, scope it to the occupant's
+     * camera (see ss_cs_cam at func_global_asm_8061DBD4). The barrel is identified by what it
+     * does rather than by actor type, so the Helm variants are covered too: its first
+     * additional-data word is the occupant (YaaD->unk0 = D_global_asm_807FBB70.unk1FC), and on
+     * entry it marked that player's PaaD->unk1F0 |= 0x20000000 (code_80150.c:1262-1265), one
+     * frame before this call. Anything else leaves the scope empty, i.e. vanilla. */
+    ss_cs_cam = NULL;
+    ss_cs_ctrl = D_global_asm_807F5D0C;
+    if ((cc_number_of_players >= 2) && (arg0 != NULL) && (arg0->additional_actor_data != NULL)) {
+        Actor *ss_occ = *(Actor **)arg0->additional_actor_data;
+        s32 ss_i;
+        for (ss_i = 0; ss_i < cc_number_of_players; ss_i++) {
+            if (character_change_array[ss_i].does_player_exist &&
+                    (character_change_array[ss_i].playerPointer == ss_occ) && (ss_occ != arg0)) {
+                PlayerAdditionalActorData *ss_paad = ss_occ->PaaD;
+                if ((ss_paad != NULL) && (ss_paad->unk1F0 & 0x20000000)) {
+                    ss_cs_cam = ss_paad->unk104;
+                }
+                break;
+            }
+        }
     }
     
     recomp_on_cutscene_play(&arg1, &arg2);

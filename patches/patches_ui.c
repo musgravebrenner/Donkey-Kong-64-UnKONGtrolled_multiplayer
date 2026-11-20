@@ -2,6 +2,10 @@
 #include "ui.h"
 #include "patches_ui.h"
 
+/* @recomp: Splitscreen - used by the sprite probe in func_global_asm_80715E94, which sits above
+ * this file's original declaration. */
+extern u8 cc_number_of_players;
+
 
 void setSpriteAlignment(u8 alignment) {
     D_global_asm_807FDB1D = alignment;
@@ -99,6 +103,37 @@ RECOMP_PATCH Gfx * func_global_asm_80715E94(Struct80717D84* sprite, Gfx *dl, s16
     if (sprite->unk36F & ALIGN_HIDING_IN_OVERSCAN) {
         if (((sprite->unk340 * 0.25) < 11) || ((sprite->unk340 * 0.25) > 309)) {
             return dl;
+        }
+    }
+    /* @recomp: Splitscreen probe (2026-10-26). The user's screenshots show a translucent light
+     * streak and the butterflies at IDENTICAL viewport-relative positions in both viewports -
+     * i.e. drawn from player 1's camera into player 2's viewport. The distant-screen quads
+     * (8066308C) were measured and never ran; the solar flare (807007B8) is single-player only.
+     * Catalogue every sprite type actually drawn, once per (update callback, viewport): the
+     * callback (+0x328) names the code that positions it, unk36F != 0 means screen-space. */
+    if (cc_number_of_players >= 2) {
+        static void *ss_sp_seen_cb[48];
+        static u8 ss_sp_seen_p[48];
+        static s32 ss_sp_seen_n = 0;
+        static s32 ss_sp_seen_map = -1;
+        s32 k;
+        if (ss_sp_seen_map != (s32)current_map) {
+            ss_sp_seen_map = current_map;
+            ss_sp_seen_n = 0;
+        }
+        for (k = 0; k < ss_sp_seen_n; k++) {
+            if (ss_sp_seen_cb[k] == sprite->unk328 && ss_sp_seen_p[k] == cc_player_index) {
+                break;
+            }
+        }
+        if (k == ss_sp_seen_n && ss_sp_seen_n < 48) {
+            ss_sp_seen_cb[ss_sp_seen_n] = sprite->unk328;
+            ss_sp_seen_p[ss_sp_seen_n] = cc_player_index;
+            ss_sp_seen_n++;
+            recomp_printf("[SS] t=0 m=%d np=%d p=%d ev=sprite cb=%08X def=%08X align=%d mode=%d x=%d y=%d z=%d chunk=%d\n",
+                (int)current_map, (int)cc_number_of_players, (int)cc_player_index,
+                (u32)sprite->unk328, (u32)sprite->unk330, (int)sprite->unk36F, (int)sprite->unk32C,
+                (int)sprite->unk340, (int)sprite->unk344, (int)sprite->unk348, (int)sprite->unk388);
         }
     }
     if (arg2 == -1) {
@@ -1807,6 +1842,55 @@ f32 morphWeather(f32 val) {
     return (val * ((f32)width / 320.0f)) + pillar_left;
 }
 
+/* @recomp: Splitscreen - confine the screen-space weather/spray layer to player 1's viewport.
+ *
+ * Symptom (user, 2026-10-26): when player 1 pans left, waterfall spray and similar effects slide
+ * RIGHT on player 2's screen; player 2's camera never affects player 1's.
+ *
+ * Cause: this layer is ONE full-screen particle pool (D_global_asm_807550E0), queued with
+ * addActorToTextOverlayRenderArray(..., 1) and drawn once by func_global_asm_8068C20C(dl, 1)
+ * AFTER the per-viewport loop (patches_ui.c, the 8068C20C call following 8062BF24), so it covers
+ * every viewport. Its particles live in screen coordinates and are moved every frame by
+ * func_global_asm_8070FA58 (code_114270.c:76-106) by the deltas of character_change_array->
+ * (= [0]) yaw and eye position, to keep them world-anchored for PLAYER 1; spawn seeds and slant
+ * (D_global_asm_807FDA1E) come from [0] as well, and the renderer below reads gPlayerPointer and
+ * D_global_asm_807F5D10. Every input is player 1's. The fluid scissor fix in patches_matrix.c is
+ * a different mechanism and could not touch this.
+ *
+ * Fix: the effect is player 1's, so draw it only inside player 1's viewport. Per-player weather
+ * would need a particle pool, drift and spawn state per player - deliberately not attempted.
+ *
+ * The scissor is derived from [0].unk270 (the same rectangle determineChunkFix uses for 3D)
+ * rather than an assumed layout, mapping each edge to the nearest of the left edge, centre and
+ * right edge, with the RT64 origin for that anchor. That is the convention alignHUDTopBottom
+ * already relies on (LEFT/RIGHT origins, offset 0 = that edge), so a full-width viewport keeps
+ * stretching to the window edges in widescreen and a quadrant's inner edge stays on the centre
+ * line. alignHUD pushed the scissor; popHUD at the end of the renderer restores it. */
+static void weatherEdge(s32 e, s32 w, s32 *origin, s32 *offset) {
+    s32 to_left = e, to_centre = e - w / 2, to_right = e - w;
+    if (to_left < 0) to_left = -to_left;
+    if (to_centre < 0) to_centre = -to_centre;
+    if (to_right < 0) to_right = -to_right;
+    if (to_left <= to_centre && to_left <= to_right) {
+        *origin = G_EX_ORIGIN_LEFT;   *offset = e;
+    } else if (to_centre <= to_right) {
+        *origin = G_EX_ORIGIN_CENTER; *offset = e - w / 2;
+    } else {
+        *origin = G_EX_ORIGIN_RIGHT;  *offset = e - w;
+    }
+}
+
+static Gfx *weatherClipToPlayer1(Gfx *dl) {
+    s32 w = D_global_asm_80744490;
+    s32 lo, lx, ro, rx;
+    weatherEdge(character_change_array[0].unk270[0], w, &lo, &lx);
+    weatherEdge(character_change_array[0].unk270[2], w, &ro, &rx);
+    gEXSetScissor(dl++, G_SC_NON_INTERLACE, lo, ro,
+                  lx, character_change_array[0].unk270[1],
+                  rx, character_change_array[0].unk270[3]);
+    return dl;
+}
+
 //@recomp: Weather renderer
 RECOMP_PATCH Gfx* func_global_asm_80710CA0(Gfx* dl, Actor* arg1) {
     f64 var_f2_2;
@@ -1855,9 +1939,13 @@ RECOMP_PATCH Gfx* func_global_asm_80710CA0(Gfx* dl, Actor* arg1) {
     gDPSetCombineMode(dl++, G_CC_MODULATEIA_PRIM, G_CC_MODULATEIA_PRIM);
     gDPSetTextureFilter(dl++, G_TF_BILERP);
     gDPSetRenderMode(dl++, G_RM_CLD_SURF, G_RM_CLD_SURF2);
-    // 
+    //
     dl = alignHUD(dl, ALIGN_LEFT);
-    // 
+    //
+    /* @recomp: Splitscreen - see weatherClipToPlayer1 above. */
+    if (cc_number_of_players >= 2) {
+        dl = weatherClipToPlayer1(dl);
+    }
     if (D_global_asm_80755264[D_global_asm_807FDA1C].unk0 == 1) {
         dl = func_global_asm_807105D4(dl, 0);
     }
@@ -2911,6 +2999,76 @@ typedef struct Struct805FD088 {
     Gfx dl[0x80];
 } Struct805FD088;
 
+/* @recomp: Splitscreen - one segment-2 camera block PER VIEWPORT.
+ *
+ * Segment 2 is this frame's Struct805FD088, filled ONCE per frame by func_global_asm_805FD088
+ * below: unk0 = a perspective from character_change_array[0], unk200 = guLookAt of
+ * character_change_array[0] (code_450.c:658-678). It is player 1's camera, and it stays bound
+ * for every viewport. Anything that builds its projection from it gets player 1's view while
+ * player 2's viewport and scissor are active, so it lands at the SAME viewport-relative spot it
+ * occupies on player 1's screen. That is the bug the user photographed: the Isles waterfall
+ * streak and the butterflies sit at identical positions in both halves, offset by exactly one
+ * viewport height, and move in player 2's half when player 1 pans.
+ *
+ * Users found, each confirmed in source:
+ *   - func_global_asm_80697230 (code_9BF30.c:49-50): animated translucent strip (texture frame
+ *     unk10++ % 16, G_RM_ZB_XLU_SURF) - the waterfall - loads D_2000000 x D_2000200 outright.
+ *   - func_critter_800257D4 (critter/code_0.c:794-797): critters (the butterflies) use
+ *     unk88[cc_player_index] x D_2000200 - player 2's lens, player 1's eye.
+ *   - the sprite draw above (func_global_asm_80715E94) "restores" D_2000000 x D_2000200 after
+ *     every screen-space sprite, leaving player 1's camera bound for what follows.
+ *
+ * Eliminated on the way, so a future session does not repeat them: the fluid scissor latch
+ * (real, fixed in patches_matrix.c, but not this), the screen-space weather layer (clipped to
+ * player 1), the distant-screen quads 8066308C (probe: never ran on Isles), the solar flare
+ * 807007B8 (single player only), every world sprite (probe: all align=0/mode=3, identical
+ * per viewport), RT64 interpolation (user: still wrong at Original 30fps).
+ *
+ * Fix: re-point segment 2 for each viewport (from func_global_asm_8062C29C, patches_main.c) at a
+ * copy of the block whose unk0/unk200 are that player's own perspective and view -
+ * character_change_array[p].unk88 / .unk8, which code_450.c:610-650 computes per player as
+ * guPerspective / guLookAtHilite from the same eye/at/up that unk200 uses for player 1. Every
+ * D_2000000 / D_2000200 user is then correct without touching each one. The other entries are
+ * copied unchanged; in particular unk100 (an ortho of PLAYER 1's viewport) is left alone because
+ * its users pair it with player 1's viewport deliberately (func_global_asm_8070068C). Only
+ * 0x000-0x240 is copied: that is everything addressed through segment 2 (D_2000000..D_2000200;
+ * the dl[] tail is referenced physically). Segment 2 is restored to the vanilla block after the
+ * viewport loop so the full-screen passes are untouched, and single player never gets here. */
+typedef struct {
+    u32 w[0x240 / 4];
+} SsSeg2Matrices;
+
+static SsSeg2Matrices ss_seg2[2][4];
+static Struct805FD088 *ss_seg2_base = NULL;
+
+Gfx *ss_seg2_per_viewport(Gfx *dl) {
+    u32 *dst;
+    u32 *src;
+    u32 *p88;
+    u32 *p8;
+    s32 i;
+    u8 p, f;
+
+    if ((cc_number_of_players < 2) || (ss_seg2_base == NULL)) {
+        return dl;
+    }
+    p = cc_player_index & 3;
+    f = D_global_asm_807444FC & 1;
+    dst = ss_seg2[f][p].w;
+    src = (u32 *)ss_seg2_base;
+    for (i = 0; i < 0x240 / 4; i++) {
+        dst[i] = src[i];
+    }
+    p88 = (u32 *)&character_change_array[p].unk88[f];
+    p8 = (u32 *)&character_change_array[p].unk8[f];
+    for (i = 0; i < 0x40 / 4; i++) {
+        dst[(0x000 / 4) + i] = p88[i];
+        dst[(0x200 / 4) + i] = p8[i];
+    }
+    gSPSegment(dl++, 0x02, osVirtualToPhysical(dst));
+    return dl;
+}
+
 Gfx *func_global_asm_8062BF24(Gfx *, Struct805FD088 *);
 Gfx *func_global_asm_8068C20C(Gfx *, u8);
 Struct80750948 *func_global_asm_806C7C94(u8);
@@ -2963,6 +3121,1740 @@ extern void *D_global_asm_8076A080;
 extern Gfx **D_1000090;
 extern void set_sprite_interpolation_state(void);
 
+/* @recomp: Splitscreen - Adventure HUD and full-screen dialogue (2026-10-29). Both are drawn or
+ * applied from func_global_asm_805FD088 below; neither does anything outside Adventure with
+ * cc_number_of_players >= 2, so single player and Kong Battle are untouched. */
+extern u8 D_global_asm_80750AB4;
+extern Mtx D_global_asm_807FDAC0;
+extern u8 D_global_asm_807501E0;
+extern Actor *D_global_asm_807F5D0C;
+extern Actor *ss_cs_cam;  /* patches_interpolation.c - Tag Barrel cutscene scope */
+extern Actor *ss_cs_ctrl;
+extern int gameIsInAdventureMode(void);
+extern void *getPointerTableFile(enum pointertable_e pointerTableIndex, s32 fileIndex, u8 arg2, u8 arg3);
+extern Gfx *func_global_asm_806A4284(Gfx *dl, Actor *arg1);
+
+/* @recomp: Splitscreen - "Adventure splitscreen", the one test every Adventure-only splitscreen
+ * feature here uses (HUD, full-screen dialogue, widescreen tiles, personal pause). Two or more
+ * players and Adventure game mode is NOT enough on its own: Kong Battle arenas also run in
+ * GAME_MODE_ADVENTURE (see splitscreen_decide_player_count in the mod), and Kong Battle is the
+ * working baseline that must stay untouched. Its four arena maps are the ones the multiplayer
+ * overlay's table lists (D_multiplayer_80026FA4, multiplayer/code_0.c:102-143). */
+int ss_adventure_splitscreen(void) {
+    if ((cc_number_of_players < 2) || !gameIsInAdventureMode() || (character_change_array == NULL)) {
+        return FALSE;
+    }
+    switch (current_map) {
+        case MAP_KONG_BATTLE_BATTLE_ARENA:
+        case MAP_KONG_BATTLE_ARENA_1:
+        case MAP_KONG_BATTLE_ARENA_2:
+        case MAP_KONG_BATTLE_ARENA_3:
+            return FALSE;
+        default:
+            return TRUE;
+    }
+}
+
+/* @recomp: Splitscreen - weapons in Adventure co-op (2026-11-01).
+ *
+ * User: "I can't take my gun in multiplayer mode." The log agreed: no player's ammo went down
+ * once all session.
+ *
+ * func_global_asm_80714608(arg0) is Kong Battle's "is this that kind of match" test:
+ * `cc_number_of_players >= 2 && arg0 == D_global_asm_807552E4.unk0` (code_117880.c:695-697), where
+ * D_global_asm_807552E4 is the Kong Battle settings block (multiplayer/code_0.c reads its mode,
+ * win condition and limits from it). Called with 0 it means "a no-weapons battle", and 19 sites
+ * consult it - every gun draw (code_E4090.c:1599/1620/1934/1945), playerCanThrowOrange, aiming,
+ * damage (code_F56F0.c:298 resets the Kong's weapon), pickups (code_F9450.c:610/1037). Nothing
+ * writes the block in Adventure, so it reads 0 and Adventure co-op behaved as a no-weapons Kong
+ * Battle. Answer "no" in Adventure splitscreen; Kong Battle, which really sets the block, is
+ * untouched. Body otherwise verbatim (matched). */
+extern struct { s32 unk0; } D_global_asm_807552E4;
+
+RECOMP_PATCH int func_global_asm_80714608(s32 arg0) {
+    if (ss_adventure_splitscreen()) {
+        return FALSE;
+    }
+    return (cc_number_of_players >= 2) && arg0 == D_global_asm_807552E4.unk0;
+}
+
+/* @recomp: Splitscreen - players 2-4 collect into the SHARED save record (2026-11-01).
+ *
+ * The HUD's counters for coloured bananas (0), coins (1), instrument ammo (7) and golden bananas
+ * (8) point into D_global_asm_807FC950[playerIndex].character_progress[kong] (hud.c:161-162), and
+ * every pickup is credited through them (changeCollectableCount(item, playerIndex, ...),
+ * code_F9450.c:385-426). Only record 0 is loaded and saved, and Adventure co-op shares progress
+ * through record 0 (the mod's func_global_asm_8067B100 already moves MOVES there). So a golden
+ * banana collected by player 2 set its collected flag - gone from the level - while its count went
+ * into an unsaved record. The pointers are repointed at record 0 by a us.toml hook at the end of
+ * func_global_asm_806F833C (the HUD setup). This patch is the other half: the 75-banana medal test
+ * below read the COLLECTOR's record (sp48), which with the counts in record 0 would stay at zero
+ * and never award a medal for players 2-4. Body verbatim from hud.c:487-535 (matched); only the
+ * record sp48 is taken from differs, and only in Adventure splitscreen. */
+typedef struct {
+    u16 *actual_count_pointer;
+    u16 hud_count;
+    u8 freeze_timer;
+    u8 counter_timer;
+    s32 screen_x;
+    s32 screen_y;
+    f32 unk_10;
+    f32 unk_14;
+    f32 unk_18;
+    u8 unk_1c;
+    u8 unk_1d;
+    u8 unk_1e;
+    u8 unk_1f;
+    u32 hud_state;
+    s32 unk_24;
+    void *counter_pointer;
+    u8 unk_2c;
+    u8 unk_2d;
+    u8 unk_2e;
+    u8 unk_2f;
+} SsHUDDisplay; /* layout of HUDDisplay, structs.h */
+extern SsHUDDisplay *func_global_asm_806F7FD0(u8 playerIndex);
+extern u16 func_global_asm_806F8EDC(s32 HUDItemIndex, s32 playerIndex);
+extern s32 func_global_asm_805FEF10(s32 *flagIndex);
+extern void func_global_asm_80687C48(void);
+extern void func_global_asm_806F8278(u8 playerIndex);
+extern s32 func_global_asm_807319D8(s32 arg0, s32 arg1, s32 arg2);
+extern u8 getLevelIndex(u8 map, u8 arg1);
+extern u8 D_global_asm_8076A0AB;
+extern void setFlag(s16 flagIndex, u8 newValue, u8 flagType);
+
+RECOMP_PATCH void changeCollectableCount(s32 HUDItemIndex, u8 playerIndex, s16 amount) {
+    SsHUDDisplay *HUDItem;
+    CharacterProgress *sp48;
+    s32 maxItemCapacity;
+    s32 levelIndex;
+    s32 flagIndex;
+    s32 amountBefore; // 38
+    s32 pad;
+    s32 pad2;
+
+    /* @recomp: Splitscreen - record 0, where the counts now live (see above). */
+    sp48 = &D_global_asm_807FC950[ss_adventure_splitscreen() ? 0 : playerIndex].character_progress[func_global_asm_806C8DE0(playerIndex)];
+    HUDItem = func_global_asm_806F7FD0(playerIndex);
+    if (((HUDItem[HUDItemIndex].unk_2d == 0) || (amount >= 0)) && (HUDItem[HUDItemIndex].unk_2c == 0)) {
+        if ((HUDItemIndex != 0xA) && (HUDItemIndex != 0xC)) {
+            if (((*HUDItem[HUDItemIndex].actual_count_pointer) + amount) < 0) {
+                *HUDItem[HUDItemIndex].actual_count_pointer = 0;
+            } else {
+                *HUDItem[HUDItemIndex].actual_count_pointer += amount;
+                maxItemCapacity = func_global_asm_806F8EDC(HUDItemIndex, playerIndex);
+                if (maxItemCapacity < (*HUDItem[HUDItemIndex].actual_count_pointer)) {
+                    *HUDItem[HUDItemIndex].actual_count_pointer = maxItemCapacity;
+                }
+                if ((HUDItemIndex == 8) && (func_global_asm_805FEF10(&flagIndex) != 0)) {
+                    setFlag(flagIndex, TRUE, FLAG_TYPE_PERMANENT);
+                }
+                if ((amount > 0) && (HUDItemIndex == 0)) {
+                    levelIndex = getLevelIndex(D_global_asm_8076A0AB, 1);
+                    amountBefore = sp48->coloured_bananas[levelIndex] + sp48->coloured_bananas_fed_to_tns[levelIndex];
+                    if ((amountBefore >= 75) && ((amountBefore - amount) < 75)) {
+                        // Award banana medal
+                        setFlag(func_global_asm_807319D8(PERMFLAG_ITEM_MEDAL_JAPES_DK, levelIndex, current_character_index[playerIndex]), TRUE, FLAG_TYPE_PERMANENT);
+                        func_global_asm_80687C48();
+                    }
+                    if ((amountBefore == 100) && ((amountBefore - amount) < 100)) {
+                        // Play 100 bananas collected jingle
+                        playSong(0xAC, 1.0f);
+                    }
+                }
+            }
+
+            // fake match
+            if (0) {
+            }
+        }
+        if (HUDItemIndex == 8) {
+            func_global_asm_806F8278(playerIndex);
+        }
+    }
+}
+
+/* Same layout as TempCBig in code_8F4B0.c: the text-overlay queue that
+ * addActorToTextOverlayRenderArray fills during the update and func_global_asm_8068C20C drains
+ * (and empties, on layer 7) during this draw. */
+typedef struct {
+    Gfx *(*fn)(Gfx *, Actor *);
+    Actor *actor;
+    u8 layer;
+    s8 pad[3];
+} SsTextOverlayEntry;
+extern SsTextOverlayEntry D_global_asm_807FC630[];
+
+/* --- Adventure HUD ------------------------------------------------------------------------
+ *
+ * Symptom (user, 2026-10-29): no life or item counts anywhere in Adventure splitscreen, while
+ * Monkey Smash shows each player's melons and ammo.
+ *
+ * Cause. Adventure's HUD switches itself off in multiplayer at both ends: the counter pop-up
+ * trigger func_global_asm_806F8BC4 (hud.c:335) is a no-op when cc_number_of_players >= 2, and the
+ * drawer func_global_asm_806FAB20 (hud.c:816) returns immediately. It is one full-screen
+ * sprite HUD built around player 1 (sprites picked by func_global_asm_806C8DE0(0), D_2000180),
+ * so re-enabling it would only give player 1 a HUD spread over everyone's viewport.
+ *
+ * Monkey Smash's per-player HUD is a different drawer that lives in the MULTIPLAYER overlay
+ * (func_multiplayer_80024CA4 / 800246EC, queued by the ACTOR_UNKNOWN_318 controller), which is
+ * not loaded in Adventure. So this reproduces its layout here, per viewport:
+ *   - health as a row of 8x8 pips, TABLE_14 HUD textures 0xB9 (2 segments) and 0xBA (1),
+ *     exactly as 800246EC draws it (confirmed in RecompiledFuncs/funcs_76.c: health is the s8
+ *     at PlayerProgress+0x2FB, full = health >> 1 at 0x80024920, half = health - 2*full at
+ *     0x80024954). Multiplayer health is 10 segments per melon (func_global_asm_8070943C), so
+ *     three melons is 15 pips = 120 px, which fits a 4P quadrant. Monkey Smash starts the row at
+ *     rect.x1 - 0x30, which would run off a viewport at that length; here it starts top-left.
+ *   - standard ammo bottom-left (homing ammo instead, in Monkey Smash's dark orange, while any
+ *     is held) and oranges bottom-right, read through func_global_asm_806F8AD4 - the same
+ *     accessor Monkey Smash uses. These are the top-level PlayerProgress fields, which are
+ *     genuinely per player (changeCollectableCount writes D_global_asm_807FC950[playerIndex]).
+ *     Colour/golden bananas are NOT shown: their HUD pointers aim at character_progress of
+ *     record [playerIndex], but Adventure progress is forced onto record 0
+ *     (func_global_asm_8067B100 in the mod), so they would read 0 for players 2-4.
+ * Monkey Smash's ammo/orange ICONS are persistent 3D-sprite objects (drawSpriteAtPosition in
+ * func_multiplayer_80026094), not textures, so they are not reproduced; the numbers sit where
+ * Monkey Smash puts them and oranges are tinted orange to tell the two apart.
+ *
+ * Rectangles come from character_change_array[i].unk270 - the viewport the fork actually
+ * renders (func_global_asm_8062C29C) - rather than Monkey Smash's func_global_asm_806C7C94
+ * table, so the HUD follows any layout change. Text uses D_20000C0 (ortho, 4 units/px) times
+ * D_global_asm_807FDAC0 (guScale 0.5, rebuilt every map load by func_global_asm_80712A40), i.e.
+ * 8 units per pixel - the same pair 80024CA4 uses with its own 0.5 scale.
+ *
+ * Pip texels are COPIED into static buffers. The first build held the game's file-cache pointer
+ * (getPointerTableFile(.., 1, 0), i.e. cached and ref-counted) and drew from it every frame. It
+ * drew correctly on DK Isles and turned to green/blue noise on entering Jungle Japes (user
+ * screenshot, 2026-11-01; the one ev=advhud record shows the load at m=34, before the m=7 entry),
+ * so that memory is released or reused across a map change regardless of the reference held. A
+ * static buffer lives in the patch image and nothing in the game can free it. */
+static u16 ss_hud_pip_tex[2][64] __attribute__((aligned(8)));
+static void *ss_hud_pip_full = NULL;
+static void *ss_hud_pip_half = NULL;
+extern s32 func_global_asm_8066B06C(s32 pointerTableIndex, s32 fileIndex);
+
+/* Uncached synchronous load into a fresh malloc (arg3 = 1 skips the cache, as the permanent HUD
+ * textures in code_100180.c:56 do), copy out, give the allocation straight back. */
+static void *ss_hud_load_pip(s32 file, u16 *dst) {
+    u8 *src;
+    u8 *out = (u8 *)dst;
+    s32 size = func_global_asm_8066B06C(TABLE_14_TEXTURES_HUD, file);
+    s32 k;
+
+    src = getPointerTableFile(TABLE_14_TEXTURES_HUD, file, 1, 1);
+    recomp_printf("[SS] t=0 m=%d np=%d p=* ev=advhudtex file=%X size=%d src=%X w0=%X\n",
+        (int)current_map, (int)cc_number_of_players, (u32)file, (int)size, (u32)src,
+        (src != NULL) ? *(u32 *)src : 0);
+    if ((src == NULL) || (size < 128)) {
+        if (src != NULL) {
+            func_global_asm_8061134C(src);
+        }
+        return NULL;
+    }
+    for (k = 0; k < 128; k++) {
+        out[k] = src[k];
+    }
+    func_global_asm_8061134C(src);
+    return dst;
+}
+
+static Gfx *ss_hud_pips(Gfx *dl, s16 *x, s16 y, void *tex, s32 count) {
+    /* func_multiplayer_800245B0: one textured rect, count pips wide, S wraps the 8x8 tile. */
+    gDPLoadTextureBlock(dl++, tex, G_IM_FMT_RGBA, G_IM_SIZ_16b, 8, 8, 0, G_TX_NOMIRROR | G_TX_WRAP, G_TX_NOMIRROR | G_TX_CLAMP, 3, 3, G_TX_NOLOD, G_TX_NOLOD);
+    gSPTextureRectangle(dl++, *x << 2, y << 2, (*x + (count * 8)) << 2, (y + 8) << 2, G_TX_RENDERTILE, 0, 0, 0x0400, 0x0400);
+    *x += count * 8;
+    return dl;
+}
+
+static void ss_hud_itoa(u32 n, char *out) {
+    char tmp[12];
+    s32 len = 0;
+    s32 i;
+    do {
+        tmp[len++] = '0' + (n % 10);
+        n /= 10;
+    } while (n != 0 && len < 11);
+    for (i = 0; i < len; i++) {
+        out[i] = tmp[len - 1 - i];
+    }
+    out[len] = '\0';
+}
+
+/* Widescreen anchoring (2026-11-01). With the tiles widened (G_EX_ORIGIN_TILED, see
+ * func_global_asm_8062C29C), a tile edge at x = 0 is the window's left edge, x = W its right
+ * edge, and x = W/2 the window's centre line - the only three places a 2-4 player tiling puts a
+ * vertical edge. Each HUD element is anchored to the edge it hugs, so it stays at that edge of
+ * its widened tile instead of where 4:3 would put it (user: "it doesn't place ammo and health
+ * at the edges of the widescreen like it should"). The offset cancels the origin's own shift
+ * (RDP::movedFromOrigin adds origin * W / RIGHT), exactly as alignHUDGameplay does for
+ * LEFT/RIGHT, including its UI-margin pillar; CENTER is the same with no margin. */
+static void ss_hud_edge(s16 edge_x, u32 *origin, s32 *off) {
+    s32 w = D_global_asm_80744490;
+    s32 pillar = recomp_get_ui_pillar();
+
+    if (edge_x <= 0) {
+        *origin = G_EX_ORIGIN_LEFT;
+        *off = -pillar * 4;
+    } else if (edge_x >= w) {
+        *origin = G_EX_ORIGIN_RIGHT;
+        *off = -(w - pillar) * 4;
+    } else {
+        *origin = G_EX_ORIGIN_CENTER;
+        *off = -(w / 2) * 4;
+    }
+}
+
+static Gfx *ss_hud_anchor(Gfx *dl, s16 edge_x) {
+    u32 origin;
+    s32 off;
+
+    ss_hud_edge(edge_x, &origin, &off);
+    gEXSetRectAlign(dl++, origin, origin, off, 0, off, 0);
+    gEXSetViewportAlign(dl++, origin, off, 0);
+    return dl;
+}
+
+/* A rect spanning a whole widened tile: its left edge anchored to x0's edge, its right to x1's. */
+static Gfx *ss_hud_anchor_span(Gfx *dl, s16 x0, s16 x1) {
+    u32 lorigin, rorigin;
+    s32 loff, roff;
+
+    ss_hud_edge(x0, &lorigin, &loff);
+    ss_hud_edge(x1, &rorigin, &roff);
+    gEXSetRectAlign(dl++, lorigin, rorigin, loff, 0, roff, 0);
+    return dl;
+}
+
+static Gfx *ss_hud_anchor_end(Gfx *dl) {
+    gEXSetRectAlign(dl++, G_EX_ORIGIN_NONE, G_EX_ORIGIN_NONE, 0, 0, 0, 0);
+    gEXSetViewportAlign(dl++, G_EX_ORIGIN_NONE, 0, 0);
+    return dl;
+}
+
+/* @recomp: Splitscreen - black backdrop for a Tag Barrel occupant's WHOLE widened tile
+ * (2026-11-01). Called from func_global_asm_8062C29C (patches_main.c) before that viewport is set.
+ *
+ * Symptom (user, 3P, two screenshots): the occupant's quarter shows the Kong-select in the old
+ * 4:3 part, and "parts outside the 4:3 ratio portion get glitchy". In the barrel the map itself
+ * is switched off for the occupant (vanilla: func_global_asm_806833DC clears
+ * global_properties_bitfield 0x30030; ss_viewport_draw_flags keeps that live for the occupant
+ * only), so the tile's colour comes from nothing but its backdrop - and every backdrop the game
+ * draws is a rectangle in the tile's own 4:3 coordinates (unk270; the default case of the
+ * skybox manager func_global_asm_80707980 fills exactly that), which RT64 does not widen. In
+ * normal play the world covers the widened margins so that never shows; with the world off,
+ * they keep whatever the framebuffer held. So this fills the whole widened tile black first,
+ * anchored at its edges like the knocked-out tile in ss_adventure_hud (the same proven span).
+ * Leaves the scissor and align for the caller to re-establish (it sets both right after). */
+Gfx *ss_barrel_backdrop(Gfx *dl, u8 p) {
+    s16 x0 = character_change_array[p].unk270[0];
+    s16 y0 = character_change_array[p].unk270[1];
+    s16 x1 = character_change_array[p].unk270[2];
+    s16 y1 = character_change_array[p].unk270[3];
+
+    gDPPipeSync(dl++);
+    gEXSetScissor(dl++, G_SC_NON_INTERLACE, G_EX_ORIGIN_LEFT, G_EX_ORIGIN_RIGHT, 0, 0, 0, D_global_asm_80744494);
+    gDPSetCycleType(dl++, G_CYC_1CYCLE);
+    gDPSetRenderMode(dl++, G_RM_OPA_SURF, G_RM_OPA_SURF2);
+    gDPSetCombineMode(dl++, G_CC_PRIMITIVE, G_CC_PRIMITIVE);
+    gDPSetPrimColor(dl++, 0, 0, 0x00, 0x00, 0x00, 0xFF);
+    dl = ss_hud_anchor_span(dl, x0, x1);
+    gDPFillRectangle(dl++, x0, y0, x1, y1);
+    dl = ss_hud_anchor_end(dl);
+    gDPPipeSync(dl++);
+    return dl;
+}
+
+static u8 ss_hud_alpha(s32 i) {
+    /* 800246EC: a player with unk2EA set (respawning/fading) fades with its shadow. */
+    CharacterChange *cc = &character_change_array[i];
+    if (cc->unk2EA && cc->playerPointer != NULL) {
+        return (cc->playerPointer->shadow_opacity > 0xFF) ? 0xFF : cc->playerPointer->shadow_opacity;
+    }
+    return 0xFF;
+}
+
+/* --- Personal pause (2026-11-01) ------------------------------------------------------------
+ *
+ * User: "When you hit start in adventure multiplayer, it should pause just your screen so that
+ * one person could go through game totals etc without interrupting the other players. If they
+ * hit quit, it should just exit that controller, and make it go from 3 player down to 2, then
+ * 2-player down to 1, then the last person has to hit exit to close out to the main menu."
+ *
+ * Vanilla co-op Start (func_global_asm_806E6234, code_E4090.c:2001-2011, run in the pressing
+ * player's own tick) sets global_properties_bitfield bit 1, which func_global_asm_805FC668 turns
+ * into a whole-game freeze plus the cut-down "mystery" menu (Return / Quit Game). The full
+ * Adventure menu (totals, Save) is a single-player carousel that crashed when forced into
+ * co-op (splitscreen_main.c, #if 0), and it is full-screen and global by construction.
+ *
+ * So co-op Start now opens a small menu of our own in that player's viewport, and freezes only
+ * that player, with the game's own per-player input kill switch: PaaD->unk1F4 & 0x20 makes
+ * handleInputsForControlState zero that player's buttons and stick (code_E4090.c:184-200).
+ * Everyone else keeps playing. The menu reads the player's RAW pad
+ * (character_change_array[i].unk294, which func_global_asm_8067B100 hands the input handler),
+ * with its own edge detection, since the processed input is the thing being zeroed.
+ *   RESUME       - close.
+ *   GAME TOTALS  - the counts the vanilla pause carousel computes (code_ACDC0.c:655-695).
+ *   SAVE GAME    - func_global_asm_8060DEC8 (saveTheGame; the mod's patch saves shared record 0).
+ *   LEAVE GAME   - confirm, then recomp_splitscreen_leave(i) benches that controller in the host
+ *                  and the current map is reloaded (func_global_asm_805FF378) with one player
+ *                  fewer; the mod restores everybody else's position and Kong. From two players
+ *                  this leaves one, who has the normal single-player pause with Exit.
+ * Logic runs once per frame from the game update (ss_pause_update, called from the
+ * func_global_asm_8068A508 patch) because LEAVE requests a map change; drawing is in
+ * ss_adventure_hud. Logged as ev=pause. */
+#define SS_PAD_A      0x8000
+#define SS_PAD_B      0x4000
+#define SS_PAD_START  0x1000
+#define SS_PAD_DUP    0x0800
+#define SS_PAD_DDOWN  0x0400
+#define SS_PAD_DLEFT  0x0200
+#define SS_PAD_DRIGHT 0x0100
+#define SS_PAUSE_FREEZE_BIT 0x20
+/* playSound arguments the single-player pause menu uses for its save confirmation, the DK "OK":
+ * func_global_asm_806A8158 at 0x806A887C-94 (RecompiledFuncs) - sound 0x23C, volume 0x7FFF,
+ * 0x427C0000 = 63.0f, 1.0f, 0, 0. */
+#define SS_SAVE_OK_SOUND 0x23C
+
+/* 2026-11-01 (user): "the start menu in singleplayer adventure mode allows you to see golden
+ * bananas, and see total bananas per-kong etc. That should be replicated in multiplayer mode so
+ * that you can see all relevant totals." The single-player pause (func_global_asm_806AA304,
+ * patched above) shows three views besides the totals - the current Kong in this level, every
+ * Kong in this level, and the whole game - so the co-op menu has the same three, read from the
+ * shared save (record 0, which Adventure co-op forces for character progress) plus this player's
+ * own Kong and consumables. Each view is split into sub-pages of at most six lines, flipped with
+ * Left/Right, so it fits a 4-player quarter. */
+enum { SS_PAGE_MAIN, SS_PAGE_KONG, SS_PAGE_LEVEL, SS_PAGE_TOTALS, SS_PAGE_LEAVE };
+enum { SS_ITEM_RESUME, SS_ITEM_KONG, SS_ITEM_LEVEL, SS_ITEM_TOTALS, SS_ITEM_SAVE, SS_ITEM_LEAVE, SS_ITEM_COUNT };
+static const u8 ss_page_subs[] = { 1, 2, 2, 3, 1 };
+
+typedef struct {
+    u8 open;
+    u8 froze;
+    u8 page;
+    u8 sub;
+    u8 cursor;
+    u16 prev;
+    s8 prev_dir;
+    s8 prev_hdir;
+    u8 saved_timer;
+} SsPause;
+
+static SsPause ss_pause[4];
+static Maps ss_pause_map = (Maps)-1;
+static Actor *ss_pause_actor[4];
+
+extern void func_global_asm_8060DEC8(void);
+extern void func_global_asm_805FF378(Maps nextMap, s32 nextExit);
+extern u8 isFlagSet(s16 flagIndex, u8 flagType);
+extern s32 countSetFlags(s32 startIndex, s32 length, u8 flagType);
+extern u16 D_global_asm_80744710[];
+/* D_global_asm_807505B8 (crown flags) is declared u16[] earlier in this file; vanilla tests it as s16. */
+extern int gameIsInDKTVMode(void);
+DECLARE_FUNC(s32, recomp_splitscreen_leave, s32);
+
+static void ss_pause_set_freeze(s32 i, u8 on) {
+    Actor *pl = character_change_array[i].playerPointer;
+    if (pl == NULL) {
+        return;
+    }
+    if (on) {
+        pl->PaaD->unk1F4 |= SS_PAUSE_FREEZE_BIT;
+        ss_pause[i].froze = 1;
+    } else if (ss_pause[i].froze) {
+        pl->PaaD->unk1F4 &= ~SS_PAUSE_FREEZE_BIT;
+        ss_pause[i].froze = 0;
+    }
+}
+
+static void ss_pause_close(s32 i, const char *why) {
+    if (!ss_pause[i].open) {
+        return;
+    }
+    ss_pause_set_freeze(i, 0);
+    ss_pause[i].open = 0;
+    recomp_printf("[SS] t=0 m=%d np=%d p=%d ev=pause on=0 why=%s\n",
+        (int)current_map, (int)cc_number_of_players, (int)i, why);
+}
+
+/* Called from the patched Start handler, in the pressing player's own tick. */
+static void ss_pause_open(s32 i) {
+    if ((i < 0) || (i >= 4) || ss_pause[i].open) {
+        return;
+    }
+    ss_pause[i].open = 1;
+    ss_pause[i].page = SS_PAGE_MAIN;
+    ss_pause[i].cursor = SS_ITEM_RESUME;
+    ss_pause[i].prev = 0xFFFF; /* the Start that opened it must not also close it */
+    ss_pause[i].sub = 0;
+    ss_pause[i].prev_hdir = 0;
+    ss_pause[i].prev_dir = 0;
+    ss_pause[i].saved_timer = 0;
+    ss_pause_actor[i] = character_change_array[i].playerPointer;
+    ss_pause_set_freeze(i, 1);
+    recomp_printf("[SS] t=0 m=%d np=%d p=%d ev=pause on=1\n",
+        (int)current_map, (int)cc_number_of_players, (int)i);
+}
+
+static void ss_pause_close_all(const char *why) {
+    s32 i;
+    for (i = 0; i < 4; i++) {
+        ss_pause_close(i, why);
+    }
+}
+
+static void ss_respawn_track(u8 new_map); /* co-op respawn points, defined below */
+
+/* Once per frame, from the game update. */
+void ss_pause_update(void) {
+    s32 i;
+    OSContPad *pad;
+    u16 btn, pressed;
+    s8 dir, hdir;
+
+    u8 new_map = FALSE;
+
+    if (current_map != ss_pause_map) {
+        /* A new map rebuilt every player Actor: nothing of ours is left frozen. */
+        for (i = 0; i < 4; i++) {
+            ss_pause[i].open = 0;
+            ss_pause[i].froze = 0;
+        }
+        ss_pause_map = current_map;
+        new_map = TRUE;
+    }
+    if (ss_adventure_splitscreen()) {
+        ss_respawn_track(new_map);
+    }
+    if (!ss_adventure_splitscreen() || (is_cutscene_active == 1)) {
+        ss_pause_close_all(ss_adventure_splitscreen() ? "cutscene" : "mode");
+        return;
+    }
+    for (i = 0; i < cc_number_of_players && i < 4; i++) {
+        if (!ss_pause[i].open) {
+            continue;
+        }
+        if (character_change_array[i].playerPointer != ss_pause_actor[i]) {
+            ss_pause_close(i, "actor");
+            continue;
+        }
+        ss_pause_set_freeze(i, 1); /* re-assert: something else may clear the bit */
+        if (ss_pause[i].saved_timer != 0) {
+            ss_pause[i].saved_timer--;
+        }
+        pad = character_change_array[i].unk294;
+        if (pad == NULL) {
+            continue;
+        }
+        btn = pad->button;
+        pressed = btn & ~ss_pause[i].prev;
+        ss_pause[i].prev = btn;
+        dir = 0;
+        if ((btn & SS_PAD_DUP) || (pad->stick_y > 40)) {
+            dir = -1;
+        } else if ((btn & SS_PAD_DDOWN) || (pad->stick_y < -40)) {
+            dir = 1;
+        }
+        hdir = 0;
+        if ((btn & SS_PAD_DLEFT) || (pad->stick_x < -40)) {
+            hdir = -1;
+        } else if ((btn & SS_PAD_DRIGHT) || (pad->stick_x > 40)) {
+            hdir = 1;
+        }
+
+        switch (ss_pause[i].page) {
+            case SS_PAGE_MAIN:
+                if ((dir != 0) && (dir != ss_pause[i].prev_dir)) {
+                    ss_pause[i].cursor = (ss_pause[i].cursor + SS_ITEM_COUNT + dir) % SS_ITEM_COUNT;
+                }
+                if (pressed & (SS_PAD_START | SS_PAD_B)) {
+                    ss_pause_close(i, "resume");
+                } else if (pressed & SS_PAD_A) {
+                    ss_pause[i].sub = 0;
+                    switch (ss_pause[i].cursor) {
+                        case SS_ITEM_RESUME:
+                            ss_pause_close(i, "resume");
+                            break;
+                        case SS_ITEM_KONG:
+                            ss_pause[i].page = SS_PAGE_KONG;
+                            break;
+                        case SS_ITEM_LEVEL:
+                            ss_pause[i].page = SS_PAGE_LEVEL;
+                            break;
+                        case SS_ITEM_TOTALS:
+                            ss_pause[i].page = SS_PAGE_TOTALS;
+                            break;
+                        case SS_ITEM_SAVE:
+                            func_global_asm_8060DEC8();
+                            playSound(SS_SAVE_OK_SOUND, 0x7FFF, 63.0f, 1.0f, 0, 0);
+                            ss_pause[i].saved_timer = 90;
+                            recomp_printf("[SS] t=0 m=%d np=%d p=%d ev=pause save=1\n",
+                                (int)current_map, (int)cc_number_of_players, (int)i);
+                            break;
+                        case SS_ITEM_LEAVE:
+                            ss_pause[i].page = SS_PAGE_LEAVE;
+                            break;
+                    }
+                }
+                break;
+            case SS_PAGE_KONG:
+            case SS_PAGE_LEVEL:
+            case SS_PAGE_TOTALS:
+                if ((hdir != 0) && (hdir != ss_pause[i].prev_hdir)) {
+                    u8 n = ss_page_subs[ss_pause[i].page];
+                    ss_pause[i].sub = (ss_pause[i].sub + n + hdir) % n;
+                }
+                if (pressed & (SS_PAD_A | SS_PAD_B | SS_PAD_START)) {
+                    ss_pause[i].page = SS_PAGE_MAIN;
+                }
+                break;
+            case SS_PAGE_LEAVE:
+                if (pressed & SS_PAD_A) {
+                    s32 ok = recomp_splitscreen_leave(i);
+                    recomp_printf("[SS] t=0 m=%d np=%d p=%d ev=pause leave=%d\n",
+                        (int)current_map, (int)cc_number_of_players, (int)i, (int)ok);
+                    ss_pause_close_all("leave");
+                    if (ok) {
+                        func_global_asm_805FF378(current_map, 0);
+                    }
+                    return;
+                } else if (pressed & (SS_PAD_B | SS_PAD_START)) {
+                    ss_pause[i].page = SS_PAGE_MAIN;
+                }
+                break;
+        }
+        ss_pause[i].prev_dir = dir;
+        ss_pause[i].prev_hdir = hdir;
+    }
+}
+
+static void ss_pause_line(char *out, const char *label, s32 value) {
+    char num[12];
+    s32 n = 0;
+    s32 k = 0;
+
+    while (label[n] != '\0') {
+        out[n] = label[n];
+        n++;
+    }
+    out[n++] = ' ';
+    ss_hud_itoa((value < 0) ? 0 : (u32)value, num);
+    while (num[k] != '\0') {
+        out[n++] = num[k++];
+    }
+    out[n] = '\0';
+}
+
+static void ss_pause_cat(char *out, const char *a, const char *b) {
+    s32 n = 0;
+    s32 k = 0;
+
+    while (a[k] != '\0') {
+        out[n++] = a[k++];
+    }
+    out[n++] = ' ';
+    k = 0;
+    while (b[k] != '\0') {
+        out[n++] = b[k++];
+    }
+    out[n] = '\0';
+}
+
+static Gfx *ss_pause_text(Gfx *dl, s16 x0, s16 x, s16 y, const char *s, u8 hi) {
+    if (hi) {
+        gDPSetPrimColor(dl++, 0, 0, 0xFF, 0xD0, 0x20, 0xFF);
+    } else {
+        gDPSetPrimColor(dl++, 0, 0, 0xFF, 0xFF, 0xFF, 0xFF);
+    }
+    dl = ss_hud_anchor(dl, x0);
+    dl = printStyledText(dl, 1, x * 8, y * 8, (u8 *)s, 4);
+    dl = ss_hud_anchor_end(dl);
+    return dl;
+}
+
+static Gfx *ss_pause_draw(Gfx *dl, s32 i) {
+    static const char *items[SS_ITEM_COUNT] = { "RESUME", "MY KONG", "THIS LEVEL", "GAME TOTALS", "SAVE GAME", "LEAVE GAME" };
+    static const char *kongs[5] = { "DK", "DIDDY", "LANKY", "TINY", "CHUNKY" };
+    static const char *levels[8] = { "JAPES", "AZTEC", "FACTORY", "GALLEON", "FOREST", "CAVES", "CASTLE", "ISLES" };
+    char line[40];
+    char num[12];
+    s16 x0 = character_change_array[i].unk270[0];
+    s16 y0 = character_change_array[i].unk270[1];
+    s16 x1 = character_change_array[i].unk270[2];
+    s16 y1 = character_change_array[i].unk270[3];
+    s16 tx = x0 + 14;
+    s16 lh = (s16)(func_global_asm_806FD894(1) * 0.5f) + 3;
+    s16 y = y0 + 6;
+    s32 k, gb, keys, crowns;
+    /* The player's own Kong (character progress is the shared record 0 in Adventure co-op) and
+     * level index as the HUD computes it (hud.c:151; Isles areas fold to 7). */
+    u8 kong = current_character_index[i];
+    u8 lvl = getLevelIndex(D_global_asm_8076A0AB, TRUE);
+    CharacterProgress *cp = &D_global_asm_807FC950[0].character_progress[(kong < 5) ? kong : 0];
+    PlayerProgress *pp = &D_global_asm_807FC950[i];
+    const char *lname = (lvl < 8) ? levels[lvl] : "LEVEL";
+
+    /* Dim the whole tile. */
+    gDPPipeSync(dl++);
+    gDPSetCycleType(dl++, G_CYC_1CYCLE);
+    gDPSetRenderMode(dl++, G_RM_XLU_SURF, G_RM_XLU_SURF2);
+    gDPSetCombineMode(dl++, G_CC_PRIMITIVE, G_CC_PRIMITIVE);
+    gDPSetPrimColor(dl++, 0, 0, 0x00, 0x00, 0x00, 0xB0);
+    dl = ss_hud_anchor_span(dl, x0, x1);
+    gDPFillRectangle(dl++, x0, y0, x1, y1);
+    dl = ss_hud_anchor_end(dl);
+
+    /* Text state as in ss_adventure_hud. */
+    gDPPipeSync(dl++);
+    gSPDisplayList(dl++, &D_1000118);
+    gSPMatrix(dl++, &D_20000C0, G_MTX_NOPUSH | G_MTX_LOAD | G_MTX_PROJECTION);
+    gSPMatrix(dl++, &D_global_asm_807FDAC0, G_MTX_NOPUSH | G_MTX_LOAD | G_MTX_MODELVIEW);
+    gDPPipeSync(dl++);
+    gDPSetCombineMode(dl++, G_CC_MODULATEIA_PRIM, G_CC_MODULATEIA_PRIM);
+
+    /* Sub-page indicator, top right of the tile, for the multi-page views. */
+    if ((ss_pause[i].page != SS_PAGE_MAIN) && (ss_page_subs[ss_pause[i].page] > 1)) {
+        s16 ix;
+        ss_hud_itoa(ss_pause[i].sub + 1, line);
+        k = 0;
+        while (line[k] != '\0') {
+            k++;
+        }
+        line[k++] = '/';
+        ss_hud_itoa(ss_page_subs[ss_pause[i].page], num);
+        {
+            s32 m = 0;
+            while (num[m] != '\0') {
+                line[k++] = num[m++];
+            }
+        }
+        line[k] = '\0';
+        ix = x1 - (s16)((getCenterOfString(1, (u8 *)line) + 8) * 0.5f) - 6;
+        gDPSetPrimColor(dl++, 0, 0, 0xA0, 0xA0, 0xA0, 0xFF);
+        dl = ss_hud_anchor(dl, x1);
+        dl = printStyledText(dl, 1, ix * 8, y * 8, (u8 *)line, 4);
+        dl = ss_hud_anchor_end(dl);
+    }
+
+    switch (ss_pause[i].page) {
+        case SS_PAGE_MAIN:
+            for (k = 0; k < SS_ITEM_COUNT; k++) {
+                const char *label = items[k];
+                if ((k == SS_ITEM_SAVE) && (ss_pause[i].saved_timer != 0)) {
+                    label = "SAVED";
+                }
+                dl = ss_pause_text(dl, x0, tx, y, label, k == ss_pause[i].cursor);
+                y += lh;
+            }
+            break;
+        case SS_PAGE_KONG:
+            /* The single-player pause's first view (func_global_asm_806AA304 case 0/1). */
+            dl = ss_pause_text(dl, x0, tx, y, (kong < 5) ? kongs[kong] : "KONG", TRUE); y += lh;
+            if (ss_pause[i].sub == 0) {
+                ss_pause_line(line, "BANANAS", (lvl < 8) ? (cp->coloured_bananas[lvl] + cp->coloured_bananas_fed_to_tns[lvl]) : 0);
+                dl = ss_pause_text(dl, x0, tx, y, line, FALSE); y += lh;
+                ss_pause_line(line, "GOLDEN", (lvl < 14) ? cp->golden_bananas[lvl] : 0);
+                dl = ss_pause_text(dl, x0, tx, y, line, FALSE); y += lh;
+                ss_pause_line(line, "COINS", cp->coins);
+                dl = ss_pause_text(dl, x0, tx, y, line, FALSE); y += lh;
+                ss_pause_cat(line, "MEDAL", ((lvl < 8) && (kong < 5) && isFlagSet(func_global_asm_807319D8(PERMFLAG_ITEM_MEDAL_JAPES_DK, lvl, kong), FLAG_TYPE_PERMANENT)) ? "YES" : "NO");
+                dl = ss_pause_text(dl, x0, tx, y, line, FALSE); y += lh;
+                ss_pause_cat(line, "BLUEPRINT", ((lvl < 8) && (kong < 5) && isFlagSet(func_global_asm_807319D8(PERMFLAG_ITEM_BLUEPRINT_JAPES_DK, lvl, kong), FLAG_TYPE_PERMANENT)) ? "YES" : "NO");
+                dl = ss_pause_text(dl, x0, tx, y, line, FALSE);
+            } else {
+                ss_pause_line(line, "AMMO", pp->homingAmmo ? pp->homingAmmo : pp->standardAmmo);
+                dl = ss_pause_text(dl, x0, tx, y, line, FALSE); y += lh;
+                ss_pause_line(line, "ORANGES", pp->oranges);
+                dl = ss_pause_text(dl, x0, tx, y, line, FALSE); y += lh;
+                ss_pause_line(line, "CRYSTALS", pp->crystals / 150);
+                dl = ss_pause_text(dl, x0, tx, y, line, FALSE); y += lh;
+                ss_pause_line(line, "FILM", pp->film);
+                dl = ss_pause_text(dl, x0, tx, y, line, FALSE); y += lh;
+                ss_pause_line(line, "MUSIC", cp->instrument_ammo);
+                dl = ss_pause_text(dl, x0, tx, y, line, FALSE);
+            }
+            break;
+        case SS_PAGE_LEVEL:
+            /* Every Kong in this level (func_global_asm_806AA304 case 2): coloured bananas
+             * (including those fed to Troff 'n' Scoff) on one page, golden on the next. */
+            ss_pause_cat(line, lname, (ss_pause[i].sub == 0) ? "BANANAS" : "GOLDEN");
+            dl = ss_pause_text(dl, x0, tx, y, line, TRUE); y += lh;
+            for (k = 0; k < 5; k++) {
+                CharacterProgress *kp = &D_global_asm_807FC950[0].character_progress[k];
+                s32 v = 0;
+                if (ss_pause[i].sub == 0) {
+                    v = (lvl < 8) ? (kp->coloured_bananas[lvl] + kp->coloured_bananas_fed_to_tns[lvl]) : 0;
+                } else {
+                    v = (lvl < 14) ? kp->golden_bananas[lvl] : 0;
+                }
+                ss_pause_line(line, kongs[k], v);
+                dl = ss_pause_text(dl, x0, tx, y, line, k == kong);
+                y += lh;
+            }
+            break;
+        case SS_PAGE_TOTALS:
+            if (ss_pause[i].sub == 0) {
+                /* As the single-player pause computes them (code_ACDC0.c:655-695). */
+                gb = 0;
+                for (k = 0; k < 5; k++) {
+                    s32 l;
+                    for (l = 0; l < 14; l++) {
+                        gb += D_global_asm_807FC950[0].character_progress[k].golden_bananas[l];
+                    }
+                }
+                keys = 0;
+                for (k = 0; k < 8; k++) {
+                    if (isFlagSet(D_global_asm_80744710[k], FLAG_TYPE_PERMANENT)) {
+                        keys++;
+                    }
+                }
+                crowns = 0;
+                for (k = 0; k < 10; k++) {
+                    if (((s16)D_global_asm_807505B8[k] >= 0) && isFlagSet((s16)D_global_asm_807505B8[k], FLAG_TYPE_PERMANENT)) {
+                        crowns++;
+                    }
+                }
+                ss_pause_line(line, "GOLDEN", gb);
+                dl = ss_pause_text(dl, x0, tx, y, line, FALSE); y += lh;
+                ss_pause_line(line, "MEDALS", countSetFlags(PERMFLAG_ITEM_MEDAL_JAPES_DK, 40, FLAG_TYPE_PERMANENT));
+                dl = ss_pause_text(dl, x0, tx, y, line, FALSE); y += lh;
+                ss_pause_line(line, "CROWNS", crowns);
+                dl = ss_pause_text(dl, x0, tx, y, line, FALSE); y += lh;
+                ss_pause_line(line, "FAIRIES", countSetFlags(PERMFLAG_ITEM_FAIRY_JAPES_POOL, 20, FLAG_TYPE_PERMANENT));
+                dl = ss_pause_text(dl, x0, tx, y, line, FALSE); y += lh;
+                ss_pause_line(line, "KEYS", keys);
+                dl = ss_pause_text(dl, x0, tx, y, line, FALSE); y += lh;
+                ss_pause_line(line, "BLUEPRINTS", countSetFlags(PERMFLAG_ITEM_GB_JAPES_BLUEPRINT_DK, 40, FLAG_TYPE_PERMANENT));
+                dl = ss_pause_text(dl, x0, tx, y, line, FALSE);
+            } else {
+                /* Golden bananas per level, all five Kongs. */
+                s32 first = (ss_pause[i].sub == 1) ? 0 : 5;
+                s32 last = (ss_pause[i].sub == 1) ? 5 : 8;
+                dl = ss_pause_text(dl, x0, tx, y, "GOLDEN BY LEVEL", TRUE); y += lh;
+                for (k = first; k < last; k++) {
+                    s32 kk;
+                    gb = 0;
+                    for (kk = 0; kk < 5; kk++) {
+                        gb += D_global_asm_807FC950[0].character_progress[kk].golden_bananas[k];
+                    }
+                    ss_pause_line(line, levels[k], gb);
+                    dl = ss_pause_text(dl, x0, tx, y, line, k == lvl);
+                    y += lh;
+                }
+                if (ss_pause[i].sub == 2) {
+                    ss_pause_line(line, "COINS", isFlagSet(PERMFLAG_ITEM_NINTENDO_COIN, FLAG_TYPE_PERMANENT) + isFlagSet(PERMFLAG_ITEM_RAREWARE_COIN, FLAG_TYPE_PERMANENT));
+                    dl = ss_pause_text(dl, x0, tx, y, line, FALSE);
+                }
+            }
+            break;
+        case SS_PAGE_LEAVE:
+            dl = ss_pause_text(dl, x0, tx, y, "LEAVE GAME", TRUE); y += lh + 4;
+            dl = ss_pause_text(dl, x0, tx, y, "A  YES", FALSE); y += lh;
+            dl = ss_pause_text(dl, x0, tx, y, "B  NO", FALSE);
+            break;
+    }
+    gDPPipeSync(dl++);
+    return dl;
+}
+
+/* --- Co-op death and respawn (2026-11-01) --------------------------------------------------
+ *
+ * User's rule: a player who loses all their melons "revives at the last tag barrel, or level
+ * entrance if they haven't been in one yet", without interrupting anyone else. (Minigames and boss
+ * fights - black screen until everyone dies or the rest win - belong with all-player minigames;
+ * today those are single-player detours, so nobody else is there.)
+ *
+ * What happened instead: every co-op death went through KONG BATTLE code. The end of the death
+ * sequence, func_global_asm_80712830 (code_114270.c:528-529), and the fall-out-of-the-level path
+ * (code_CEAE0.c:590-603) both call func_multiplayer_80026D40 whenever cc_number_of_players >= 2, and
+ * the recompiler compiles overlay calls as DIRECT calls to the recompiled function
+ * (RecompiledFuncs: `func_multiplayer_80026B0C(rdram, ctx)` at 0x80708D14), so Kong Battle's code
+ * really runs in Adventure, overlay loaded or not. It respawned the player at whichever of exits
+ * 0-3 was farthest from everyone else (func_multiplayer_80026BD8). Its neighbours ran too: match
+ * scoring on death (80026B0C, via func_global_asm_80708C24), a hit tally (80026E20, via
+ * func_global_asm_806C9974), and a crowd-noise flag (800268C0) that writes D_multiplayer_80026F70 -
+ * an address inside whatever overlay is loaded there in Adventure (.critter). Those last calls are
+ * gated on D_global_asm_807FBB64 & 0x04000000, which the mod SETS to enable Adventure splitscreen.
+ *
+ * The overlay functions themselves are patched (as patches_ui.c already does for bonus, race and
+ * boss overlay functions), so every caller is covered: in Adventure splitscreen the three
+ * bookkeeping ones do nothing and the respawn puts the player at their own respawn point. Kong
+ * Battle runs the original bodies. The respawn reproduces Kong Battle's func_global_asm_806C9434
+ * (code_CC800.c:586-622) minus two things that must not run here: its call back into the overlay
+ * (800268DC, Kong Battle loadout), and func_global_asm_806C90C4's exit lookup, which also clears and
+ * may re-set the loading-zone lockout (global_properties_bitfield 0x400). Respawn points are
+ * tracked per player per map in ss_respawn_track (from ss_pause_update): the position each player
+ * arrived at, and the position at the moment they leave a Tag Barrel (control_state 0x42). */
+typedef struct {
+    Maps map;
+    f32 x, y, z;
+    s16 yrot;
+    u8 valid;
+} SsRespawnPoint;
+
+static SsRespawnPoint ss_respawn_arrival[4];
+static SsRespawnPoint ss_respawn_barrel[4];
+static u8 ss_respawn_prev_cs[4];
+static u8 ss_out[4]; /* knocked out of the current minigame map - see ss_coop_death */
+
+static void ss_respawn_note(SsRespawnPoint *pt, Actor *pl) {
+    pt->map = current_map;
+    pt->x = pl->x_position;
+    pt->y = pl->y_position;
+    pt->z = pl->z_position;
+    pt->yrot = pl->y_rotation;
+    pt->valid = 1;
+}
+
+/* Once per frame from ss_pause_update. new_map is TRUE on the first update of a map. */
+static void ss_respawn_track(u8 new_map) {
+    s32 i;
+    if (new_map) {
+        for (i = 0; i < 4; i++) {
+            ss_out[i] = 0;
+        }
+    }
+    for (i = 0; i < cc_number_of_players && i < 4; i++) {
+        Actor *pl = character_change_array[i].playerPointer;
+        u8 cs;
+        if (!character_change_array[i].does_player_exist || (pl == NULL)) {
+            continue;
+        }
+        if (ss_out[i]) {
+            pl->PaaD->unk1F4 |= SS_PAUSE_FREEZE_BIT; /* stays frozen while knocked out */
+        }
+        cs = pl->control_state;
+        if (new_map || !ss_respawn_arrival[i].valid || (ss_respawn_arrival[i].map != current_map)) {
+            ss_respawn_note(&ss_respawn_arrival[i], pl);
+        }
+        if ((ss_respawn_prev_cs[i] == 0x42) && (cs != 0x42)) {
+            ss_respawn_note(&ss_respawn_barrel[i], pl);
+            recomp_printf("[SS] t=0 m=%d np=%d p=%d ev=respawnpt kind=barrel x=%d y=%d z=%d\n",
+                (int)current_map, (int)cc_number_of_players, (int)i,
+                (int)pl->x_position, (int)pl->y_position, (int)pl->z_position);
+        }
+        ss_respawn_prev_cs[i] = cs;
+    }
+}
+
+extern void func_global_asm_80605314(Actor *arg0, u8 arg1);
+extern void func_global_asm_806C8220(s32 arg0, void *arg1, s32 arg2);
+extern void func_global_asm_80709464(u8 playerIndex);
+extern void func_global_asm_806C9304(Actor *arg0, PlayerAdditionalActorData *arg1);
+extern void func_global_asm_8061EB04(Actor *arg0, s32 arg1);
+extern void func_global_asm_806C8D20(Actor *arg0);
+extern void func_global_asm_806CFF9C(Actor *arg0);
+extern u8 func_global_asm_8061CB50(void);
+extern Actor *gCurrentPlayer;
+
+static void ss_coop_respawn(Actor *pl, s32 idx) {
+    PlayerAdditionalActorData *PaaD = pl->PaaD;
+    void *sp34 = (void *)pl->unk178;
+    SsRespawnPoint *pt = NULL;
+    Actor *saved_player = gCurrentPlayer;
+    const char *kind = "here";
+    u8 k;
+
+    if ((idx >= 0) && (idx < 4)) {
+        if (ss_respawn_barrel[idx].valid && (ss_respawn_barrel[idx].map == current_map)) {
+            pt = &ss_respawn_barrel[idx];
+            kind = "barrel";
+        } else if (ss_respawn_arrival[idx].valid && (ss_respawn_arrival[idx].map == current_map)) {
+            pt = &ss_respawn_arrival[idx];
+            kind = "entrance";
+        }
+    }
+    /* The helpers below use gCurrentPlayer (vanilla runs this in the dying player's own tick). */
+    gCurrentPlayer = pl;
+    PaaD->unk250 = 0x78;
+    for (k = 0; k < 2; k++) {
+        func_global_asm_80605314(pl, k);
+    }
+    /* In place of func_global_asm_806C90C4's exit placement (its has_autowalk == 0 case). */
+    if (pt != NULL) {
+        pl->unkAC = -10000.0f;
+        pl->x_position = pt->x;
+        pl->y_position = pt->y;
+        pl->unkA0 = pt->y;
+        pl->z_position = pt->z;
+        pl->y_rotation = pt->yrot;
+        pl->unkEE = pt->yrot;
+    }
+    pl->unk6A &= ~0x200;
+    func_global_asm_806C8220(0, sp34, pl->unk58);
+    func_global_asm_80709464(idx);
+    pl->unkB8 = 0.0f;
+    PaaD->unk1F0 &= 0xF7FFFF5F;
+    PaaD->unk200 = 0;
+    PaaD->unk4 = 0.0f;
+    func_global_asm_806C9304(pl, PaaD);
+    if (!func_global_asm_8061CB50()) {
+        func_global_asm_8061EB04(pl, idx);
+    }
+    func_global_asm_806C8D20(pl);
+    func_global_asm_806CFF9C(pl);
+    pl->z_rotation = 0;
+    pl->x_rotation = 0;
+    character_change_array[idx].unk2DC.unk6 |= 1;
+    gCurrentPlayer = saved_player;
+    recomp_printf("[SS] t=0 m=%d np=%d p=%d ev=respawn at=%s x=%d y=%d z=%d\n",
+        (int)current_map, (int)cc_number_of_players, (int)idx, kind,
+        (int)pl->x_position, (int)pl->y_position, (int)pl->z_position);
+}
+
+/* Knock-out in minigame maps (battle arenas first; user: in "minigames/boss fights" a dead
+ * player's "screen will go black until the other players all die, or they win and exit").
+ *
+ * Minigame maps carry D_global_asm_807FBB64 & 0x400, and vanilla death there leaves the minigame
+ * for everybody (func_global_asm_80712830's 0x400 branch: func_global_asm_805FF800 resolves the way
+ * back, func_global_asm_805FF378 goes). In Adventure splitscreen a death there now knocks that
+ * player out instead while anyone else is still in: they are respawned (state reset, full
+ * melons) at their arrival point, frozen with the per-player input kill switch, and their tile is
+ * painted black by ss_adventure_hud. When the last player still in dies, the vanilla exit runs.
+ * Cleared on every map change (ss_pause_update). */
+extern u32 D_global_asm_807FBB64;
+extern void func_global_asm_805FF800(Maps *map, s32 *exit);
+/* ss_out (knocked-out players) is declared with the respawn state above. */
+
+static u8 ss_others_in(s32 idx) {
+    s32 i;
+    for (i = 0; i < cc_number_of_players && i < 4; i++) {
+        if ((i != idx) && character_change_array[i].does_player_exist && !ss_out[i]) {
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
+
+/* @recomp: Splitscreen - co-op health is single player's (2026-11-01).
+ *
+ * User: "In single player mode, you have a single melon to start, but the melon is split into 4
+ * quarters. You should have the equivalent amount of life in multiplayer ... the equivalent of 1
+ * melon in single player adventure mode is 4 hits or 2 melon sprites in multiplayer."
+ *
+ * func_global_asm_8070943C is "health segments per melon" (code_10D2D0.c:221-224): 4 in single
+ * player, 10 whenever cc_number_of_players > 1 - Kong Battle's tuning. A hit costs one segment
+ * (func_global_asm_806C9974(idx, -1)), so a co-op melon took ten hits, and the HUD (two segments
+ * per pip, func_multiplayer_800246EC's rule) showed five pips per melon. In Adventure splitscreen
+ * return 4: one melon = four hits = two pips, as in single player. Everything that sizes health
+ * goes through this - max health (func_global_asm_80709464, the mod's arrival refill), healing caps
+ * (func_global_asm_80708C24). Kong Battle keeps its 10. Body otherwise verbatim (matched). */
+RECOMP_PATCH s32 func_global_asm_8070943C(void) {
+    if (ss_adventure_splitscreen()) {
+        return 4;
+    }
+    return cc_number_of_players > 1 ? 10 : 4;
+}
+
+/* Asked by a us.toml hook in the battle-arena controller func_bonus_80024E38 (bonus/code_0.c:441):
+ * its failure test is `gPlayerPointer->control_state == 0x39` (code_0.c:478), i.e. PLAYER 1
+ * falling ends the arena for everyone before player 1's own death sequence - the one that would
+ * knock them out like players 2-3 - ever runs (user, 2026-11-01: "if player 1 does, the bash
+ * ends"; the log shows ev=knockout for players 2-3 only). TRUE means "do not fail the arena for
+ * player 1 here; their own death sequence will knock them out". */
+s32 ss_arena_p1_fall_is_knockout(void) {
+    return ss_adventure_splitscreen() && !ss_out[0] && ss_others_in(0);
+}
+
+/* Every Adventure-splitscreen death ends here (patched 80712830 and 80026D40). */
+static void ss_coop_death(Actor *pl, s32 idx) {
+    if ((D_global_asm_807FBB64 & 0x400) && (idx >= 0) && (idx < 4)) {
+        if (ss_others_in(idx)) {
+            u8 was_out = ss_out[idx];
+            ss_out[idx] = 1;
+            ss_respawn_barrel[idx].valid = 0; /* minigame: back to where they came in */
+            ss_coop_respawn(pl, idx);
+            pl->PaaD->unk1F4 |= SS_PAUSE_FREEZE_BIT;
+            if (!was_out) {
+                recomp_printf("[SS] t=0 m=%d np=%d p=%d ev=knockout left_in=%d\n",
+                    (int)current_map, (int)cc_number_of_players, (int)idx, (int)ss_others_in(-1));
+            }
+            return;
+        } else {
+            Maps map;
+            s32 exit;
+            recomp_printf("[SS] t=0 m=%d np=%d p=%d ev=knockout last=1\n",
+                (int)current_map, (int)cc_number_of_players, (int)idx);
+            pl->control_state_progress++;
+            func_global_asm_805FF800(&map, &exit);
+            func_global_asm_805FF378(map, exit);
+            return;
+        }
+    }
+    ss_coop_respawn(pl, idx);
+}
+
+/* End of the death sequence (code_114270.c:495-533, matched); verbatim apart from routing an
+ * Adventure-splitscreen death on a minigame map through ss_coop_death. Its multiplayer branch
+ * already goes to the patched func_multiplayer_80026D40 below. */
+extern void func_global_asm_805FF1B0(s32 exit);
+extern u32 D_global_asm_807FBB68;
+void func_multiplayer_80026D40(Actor *arg0, s32 playerIndex); /* patched below */
+
+RECOMP_PATCH void func_global_asm_80712830(Actor *arg0, s32 exit) {
+    Actor *temp_a2; // TODO: This is just padding too... hmm
+    Maps map;
+    s32 stackpad;
+    Maps sp20;
+    s32 sp1C;
+
+    func_global_asm_80709464(exit);
+    if (D_global_asm_807FBB64 & 1) {
+        arg0->control_state_progress++;
+        if (D_global_asm_807FBB68 & 2) {
+            // K. Rool: Reset Tiny Phase Progress Flags and Round Counter
+            setFlag(TEMPFLAG_RESET_TINY_PHASE, TRUE, FLAG_TYPE_TEMPORARY);
+            map = MAP_DK_ISLES_OVERWORLD;
+            exit = 0xC;
+        } else {
+            map = MAP_TROFF_N_SCOFF;
+            if (current_map == MAP_FUNGI_SPIDER) {
+                map = MAP_FUNGI_REAR_PART_OF_MILL;
+                exit = 1;
+            } else {
+                exit = 2;
+            }
+        }
+        func_global_asm_805FF378(map, exit);
+        return;
+    }
+    if (D_global_asm_807FBB64 & 0x400) {
+        /* @recomp: Splitscreen - knock-out instead of ending the minigame for everyone. */
+        if (ss_adventure_splitscreen()) {
+            ss_coop_death(arg0, exit);
+            return;
+        }
+        arg0->control_state_progress++;
+        func_global_asm_805FF800(&sp20, &sp1C);
+        func_global_asm_805FF378(sp20, sp1C);
+        return;
+    }
+    if (cc_number_of_players >= 2) {
+        func_multiplayer_80026D40(arg0, exit);
+    } else {
+        func_global_asm_805FF1B0(exit);
+    }
+}
+
+/* Kong Battle's respawn (multiplayer/code_0.c:1169-1180, matched); verbatim apart from the
+ * Adventure branch. */
+extern u32 D_global_asm_807552E8;
+extern s32 func_multiplayer_80024254(s32 playerIndex);
+extern s32 func_multiplayer_80026BD8(s32 arg0);
+extern void func_global_asm_806C9434(s32 arg0);
+/* setAction is declared in patches_ui.h. */
+
+RECOMP_PATCH void func_multiplayer_80026D40(Actor *arg0, s32 playerIndex) {
+    if (ss_adventure_splitscreen()) {
+        ss_coop_death(arg0, playerIndex);
+        return;
+    }
+    if ((D_global_asm_807552E8 == 4) && (func_multiplayer_80024254(playerIndex) == 0)) {
+        D_global_asm_807FC950[playerIndex].health = 0;
+        arg0->control_state_progress++;
+        setAction(0x5B, NULL, playerIndex);
+        arg0->noclip_byte = 1;
+    } else {
+        func_global_asm_806C9434(func_multiplayer_80026BD8(playerIndex));
+        character_change_array[playerIndex].unk2DC.unk6 |= 1;
+        func_global_asm_806CFF9C(arg0);
+    }
+}
+
+/* Kong Battle's death scoring (multiplayer/code_0.c:1112-1129). In Adventure it docked coins
+ * (case 2) and instrument ammo (cases 4/5) on death, depending on whatever Kong Battle setting
+ * was left in D_global_asm_807552E8, and set the dying Kong's noclip_byte. */
+extern void func_multiplayer_800269C8(u8 playerIndex, s8 arg1);
+
+RECOMP_PATCH void func_multiplayer_80026B0C(s32 playerIndex) {
+    Actor *player;
+
+    if (ss_adventure_splitscreen()) {
+        return;
+    }
+    player = character_change_array[playerIndex].playerPointer;
+    player->noclip_byte = 0xC;
+    switch (D_global_asm_807552E8) {
+        case 2:
+            changeCollectableCount(1, playerIndex, -3);
+            break;
+        case 5:
+            changeCollectableCount(7, playerIndex, -64);
+            // fallthrough
+        case 3:
+            func_multiplayer_800269C8(playerIndex, 0);
+            break;
+        case 4:
+            changeCollectableCount(7, playerIndex, -1);
+            break;
+    }
+}
+
+/* Kong Battle's crowd-noise request (multiplayer/code_0.c:1061-1063): writes overlay data. */
+extern u8 D_multiplayer_80026F70;
+
+RECOMP_PATCH void func_multiplayer_800268C0(u8 arg0) {
+    if (ss_adventure_splitscreen()) {
+        return;
+    }
+    D_multiplayer_80026F70 |= arg0;
+}
+
+/* Kong Battle's hit tally (multiplayer/code_0.c:1182-1205). */
+extern Actor *func_global_asm_806C9FD8(Actor *arg0);
+
+RECOMP_PATCH void func_multiplayer_80026E20(u8 playerIndex, s8 arg1) {
+    Actor *temp_v0;
+    PlayerAdditionalActorData *PaaD;
+    s32 temp[3];
+    PlayerProgress *PP;
+    CharacterChange *CC;
+
+    if (ss_adventure_splitscreen()) {
+        return;
+    }
+    PP = &D_global_asm_807FC950[playerIndex];
+    CC = &character_change_array[playerIndex];
+    if ((PP->health + PP->unk2FD) > 0) {
+        if (CC->unk2A0 != NULL) {
+            temp_v0 = func_global_asm_806C9FD8(CC->unk2A0);
+            if (temp_v0 != NULL) {
+                if (temp_v0->interactable == 1) {
+                    PaaD = temp_v0->PaaD;
+                    if ((PP->health + PP->unk2FD + arg1) <= 0) {
+                        D_global_asm_807FC950[PaaD->unk1A4].unk2FE[playerIndex]++;
+                    }
+                }
+            }
+        }
+    }
+    if (D_global_asm_807552E8 == 3 || D_global_asm_807552E8 == 5) {
+        func_multiplayer_800269C8(playerIndex, arg1);
+    }
+}
+
+/* @recomp: Splitscreen - Start opens a PERSONAL pause in Adventure splitscreen (see above).
+ * Body verbatim from code_E4090.c:2001-2011 (matched); only the action on success differs. */
+extern f32 D_global_asm_807FD888;
+extern u8 D_global_asm_807FC8B9;
+extern u8 func_global_asm_8061CB50(void);
+extern s32 func_global_asm_8062919C(void);
+extern s32 func_global_asm_806291A8(void);
+extern int gameIsInMysteryMenuMinigameMode(void);
+typedef struct {
+    u8 pad0[0x2C];
+    u16 unk2C;
+    u8 pad2E[0x34 - 0x2E];
+} SsInputState; /* layout of Struct807FD610 (variables.h:141-157) up to what is read here */
+extern SsInputState D_global_asm_807FD610[];
+
+RECOMP_PATCH void func_global_asm_806E6234(void) {
+    if ((D_global_asm_807FD610[cc_player_index].unk2C & START_BUTTON)
+        && !func_global_asm_8061CB50()
+        && (D_global_asm_807FD888 == 0.0f)
+        && (gameIsInAdventureMode() || gameIsInMysteryMenuMinigameMode() || gameIsInDKTVMode())
+        && !func_global_asm_8062919C()
+        && !func_global_asm_806291A8()) {
+        if (ss_adventure_splitscreen()) {
+            ss_pause_open(cc_player_index);
+            return;
+        }
+        D_global_asm_807FC8B9 = cc_player_index;
+        global_properties_bitfield |= 1;
+    }
+}
+
+Gfx *ss_adventure_hud(Gfx *dl) {
+    static u8 ss_hud_logged_np = 0;
+    char buf[12];
+    s32 i;
+    s32 health, full, half, value, homing;
+    s16 x, y, x0, y0, x1, y1;
+    u8 alpha;
+    f32 fh;
+
+    if (!ss_adventure_splitscreen()) {
+        return dl;
+    }
+    /* Hidden while paused (Monkey Smash's own gate, func_multiplayer_80025264) and during
+     * cutscenes, where 1P hides its HUD too. */
+    if ((global_properties_bitfield & 3) || (is_cutscene_active == 1)) {
+        return dl;
+    }
+    if (ss_hud_pip_full == NULL) {
+        /* One attempt per session; a failure is logged by ss_hud_load_pip and leaves no pips
+         * rather than retrying (and loading) every frame. */
+        static u8 ss_hud_tried = 0;
+        if (!ss_hud_tried) {
+            ss_hud_tried = 1;
+            ss_hud_pip_full = ss_hud_load_pip(0xB9, ss_hud_pip_tex[0]);
+            ss_hud_pip_half = ss_hud_load_pip(0xBA, ss_hud_pip_tex[1]);
+        }
+    }
+    if (ss_hud_logged_np != cc_number_of_players) {
+        ss_hud_logged_np = cc_number_of_players;
+        recomp_printf("[SS] t=0 m=%d np=%d p=* ev=advhud pipfull=%X piphalf=%X r0=%d,%d,%d,%d\n",
+            (int)current_map, (int)cc_number_of_players, (u32)ss_hud_pip_full, (u32)ss_hud_pip_half,
+            (int)character_change_array[0].unk270[0], (int)character_change_array[0].unk270[1],
+            (int)character_change_array[0].unk270[2], (int)character_change_array[0].unk270[3]);
+    }
+
+    /* The whole window, edge to edge: a plain full-screen scissor would be compressed back to the
+     * 4:3 centre and clip anything anchored to a window edge (alignHUDTopBottom does the same). */
+    gEXPushScissor(dl++);
+    gEXSetScissor(dl++, G_SC_NON_INTERLACE, G_EX_ORIGIN_LEFT, G_EX_ORIGIN_RIGHT, 0, 0, 0, D_global_asm_80744494);
+
+    /* Knocked out of a minigame (ss_coop_death): that player's whole tile goes black until the
+     * minigame ends one way or the other. Their HUD is skipped below. */
+    for (i = 0; i < cc_number_of_players && i < 4; i++) {
+        if (ss_out[i]) {
+            s16 bx0 = character_change_array[i].unk270[0];
+            s16 bx1 = character_change_array[i].unk270[2];
+            gDPPipeSync(dl++);
+            gDPSetCycleType(dl++, G_CYC_1CYCLE);
+            gDPSetRenderMode(dl++, G_RM_XLU_SURF, G_RM_XLU_SURF2);
+            gDPSetCombineMode(dl++, G_CC_PRIMITIVE, G_CC_PRIMITIVE);
+            gDPSetPrimColor(dl++, 0, 0, 0x00, 0x00, 0x00, 0xFF);
+            dl = ss_hud_anchor_span(dl, bx0, bx1);
+            gDPFillRectangle(dl++, bx0, character_change_array[i].unk270[1], bx1, character_change_array[i].unk270[3]);
+            dl = ss_hud_anchor_end(dl);
+        }
+    }
+
+    /* Health pips - render state from 800246EC. */
+    if ((ss_hud_pip_full != NULL) && (ss_hud_pip_half != NULL)) {
+        gDPPipeSync(dl++);
+        gSPDisplayList(dl++, &D_1000118);
+        gDPSetRenderMode(dl++, G_RM_XLU_SURF, G_RM_NOOP2);
+        gDPSetCombineMode(dl++, G_CC_DECALRGBA, G_CC_DECALRGBA);
+        gSPMatrix(dl++, &D_20000C0, G_MTX_NOPUSH | G_MTX_LOAD | G_MTX_PROJECTION);
+        gDPSetTextureFilter(dl++, G_TF_POINT);
+        gDPSetTexturePersp(dl++, G_TP_NONE);
+        for (i = 0; i < cc_number_of_players; i++) {
+            if (!character_change_array[i].does_player_exist || ss_out[i]) {
+                continue;
+            }
+            alpha = ss_hud_alpha(i);
+            if (alpha == 0) {
+                continue;
+            }
+            health = D_global_asm_807FC950[i].health;
+            if (health <= 0) {
+                continue;
+            }
+            full = health >> 1;
+            half = health - (full << 1);
+            x = character_change_array[i].unk270[0] + 10;
+            y = character_change_array[i].unk270[1] + 8;
+            gDPSetPrimColor(dl++, 0, 0, 0xFF, 0xFF, 0xFF, alpha);
+            dl = ss_hud_anchor(dl, character_change_array[i].unk270[0]);
+            if (full) {
+                dl = ss_hud_pips(dl, &x, y, ss_hud_pip_full, full);
+            }
+            if (half) {
+                dl = ss_hud_pips(dl, &x, y, ss_hud_pip_half, half);
+            }
+            dl = ss_hud_anchor_end(dl);
+        }
+    }
+
+    /* Ammo and oranges - text state from 80024CA4. */
+    fh = func_global_asm_806FD894(1);
+    gDPPipeSync(dl++);
+    gSPDisplayList(dl++, &D_1000118);
+    gSPMatrix(dl++, &D_20000C0, G_MTX_NOPUSH | G_MTX_LOAD | G_MTX_PROJECTION);
+    gSPMatrix(dl++, &D_global_asm_807FDAC0, G_MTX_NOPUSH | G_MTX_LOAD | G_MTX_MODELVIEW);
+    gDPPipeSync(dl++);
+    gDPSetCombineMode(dl++, G_CC_MODULATEIA_PRIM, G_CC_MODULATEIA_PRIM);
+    for (i = 0; i < cc_number_of_players; i++) {
+        if (!character_change_array[i].does_player_exist || ss_out[i]) {
+            continue;
+        }
+        alpha = ss_hud_alpha(i);
+        if (alpha == 0) {
+            continue;
+        }
+        x0 = character_change_array[i].unk270[0];
+        y0 = character_change_array[i].unk270[1];
+        x1 = character_change_array[i].unk270[2];
+        y1 = character_change_array[i].unk270[3];
+        if ((x1 <= x0) || (y1 <= y0)) {
+            continue;
+        }
+        y = y1 - (s16)((8.0f + fh) * 0.5f) - 4;
+
+        homing = func_global_asm_806F8AD4(3, i);
+        value = homing ? homing : func_global_asm_806F8AD4(2, i);
+        if (homing) {
+            gDPSetPrimColor(dl++, 0, 0, 0x64, 0x1E, 0x00, alpha);
+        } else {
+            gDPSetPrimColor(dl++, 0, 0, 0xFF, 0xFF, 0xFF, alpha);
+        }
+        ss_hud_itoa(value, buf);
+        dl = ss_hud_anchor(dl, x0);
+        dl = printStyledText(dl, 1, (x0 + 8) * 8, y * 8, (u8 *)buf, 4);
+        dl = ss_hud_anchor_end(dl);
+
+        gDPSetPrimColor(dl++, 0, 0, 0xFF, 0xA0, 0x20, alpha);
+        ss_hud_itoa(func_global_asm_806F8AD4(4, i), buf);
+        x = x1 - (s16)((getCenterOfString(1, (u8 *)buf) + 8) * 0.5f) - 4;
+        dl = ss_hud_anchor(dl, x1);
+        dl = printStyledText(dl, 1, x * 8, y * 8, (u8 *)buf, 4);
+        dl = ss_hud_anchor_end(dl);
+    }
+    gDPPipeSync(dl++);
+    /* Personal pause menus, over their own tiles. */
+    for (i = 0; i < cc_number_of_players && i < 4; i++) {
+        if (ss_pause[i].open) {
+            dl = ss_pause_draw(dl, i);
+        }
+    }
+    gEXPopScissor(dl++);
+    return dl;
+}
+
+/* --- Full-screen dialogue ------------------------------------------------------------------
+ *
+ * Symptom (user, 2026-10-29): Squawks' text cannot be read in splitscreen; asked for it to go
+ * full-screen like the shops and cutscene maps (which are full-screen because they are
+ * single-player maps - the fork drops to one player there).
+ *
+ * Cause. The text bubble (func_global_asm_806A5868 ticks it, queues func_global_asm_806A4284 on
+ * text-overlay layer 3) is a fixed-size box positioned by projecting the speaker and then
+ * clamped to character_change_array[0].unk270 - player 1's viewport only (code_A8400.c:277-280,
+ * func_global_asm_806A4DDC). It is a 1P presentation squeezed into one split.
+ *
+ * Fix: while a bubble is up, render ONE full-screen view, the way vanilla's own single-screen
+ * multiplayer mode does (D_global_asm_80750AB8 == 1 -> D_global_asm_80750AB4 = 1,
+ * func_global_asm_806C7C10). Two pieces:
+ *   1. character_change_array[0]'s viewport (unk270, and the derived unk278/unk27A/unk280
+ *      width/height/aspect, as func_global_asm_805FD088 itself recomputes them) becomes the union
+ *      of every player's viewport. This is applied at the END of a draw and so is in place for
+ *      the next frame's func_global_asm_805FCA94, which builds the per-player perspective from
+ *      unk280 BEFORE this draw runs (code_450.c:424/428 then :450) - so no frame is drawn with
+ *      a stale aspect. The bubble's clamp then sees the whole screen too.
+ *   2. D_global_asm_80750AB4 = 1 for the duration of the viewport loop ONLY. The loop
+ *      (func_global_asm_8062BF24, unmatched) re-reads that byte as its bound every iteration
+ *      (0x8062BFBC/0x8062C160, RecompiledFuncs), so only viewport 0 is drawn. It is NOT left at 1
+ *      across the update: code_36880.c:1683 mallocs per-prop buffers sized by it, and a prop
+ *      initialised while it read 1 would be overrun once it went back to N. The other render
+ *      readers just loop fewer times; patches_matrix.c's AB4 == 1 path only caches an alpha
+ *      that is never read again once AB4 is back to N.
+ * Viewport 0 is player 1's camera. During a cutscene every camera runs the cutscene bank (see
+ * ss_cs_cam, patches_interpolation.c), so it shows the scene whoever triggered it. Tag Barrel
+ * cutscenes, which ss_cs_cam scopes to the occupant, are excluded - the others keep playing.
+ *
+ * The switch latches for the rest of the cutscene once a bubble has appeared, so the screen does
+ * not flick back to split between lines of dialogue. Restoration checks that
+ * character_change_array and the map are the ones it saved from, so a map change mid-dialogue
+ * (which rebuilds the array from func_global_asm_806C7C94) is never overwritten. */
+static u8 ss_fs_active = 0;
+static u8 ss_fs_latched = 0;
+static CharacterChange *ss_fs_cc = NULL;
+static Maps ss_fs_map;
+static s16 ss_fs_saved270[4];
+static s16 ss_fs_saved278;
+static s16 ss_fs_saved27A;
+static f32 ss_fs_saved280;
+
+static u8 ss_fs_bubble_queued(void) {
+    u8 i;
+    for (i = 0; (i < D_global_asm_807501E0) && (i < 8); i++) {
+        if (D_global_asm_807FC630[i].fn == func_global_asm_806A4284) {
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
+
+static void ss_fs_restore(void) {
+    s32 k;
+    if (!ss_fs_active) {
+        return;
+    }
+    ss_fs_active = 0;
+    if ((character_change_array == ss_fs_cc) && (current_map == ss_fs_map) && (ss_fs_cc != NULL)) {
+        for (k = 0; k < 4; k++) {
+            ss_fs_cc[0].unk270[k] = ss_fs_saved270[k];
+        }
+        ss_fs_cc[0].unk278 = ss_fs_saved278;
+        ss_fs_cc[0].unk27A = ss_fs_saved27A;
+        ss_fs_cc[0].unk280 = ss_fs_saved280;
+    }
+    recomp_printf("[SS] t=0 m=%d np=%d p=* ev=dialogfs on=0 restored=%d r0=%d,%d,%d,%d\n",
+        (int)current_map, (int)cc_number_of_players, (int)(character_change_array == ss_fs_cc),
+        (character_change_array != NULL) ? (int)character_change_array[0].unk270[0] : -1,
+        (character_change_array != NULL) ? (int)character_change_array[0].unk270[1] : -1,
+        (character_change_array != NULL) ? (int)character_change_array[0].unk270[2] : -1,
+        (character_change_array != NULL) ? (int)character_change_array[0].unk270[3] : -1);
+}
+
+static void ss_fs_apply(void) {
+    CharacterChange *cc = character_change_array;
+    s16 x0, y0, x1, y1;
+    s32 i, k;
+
+    x0 = cc[0].unk270[0];
+    y0 = cc[0].unk270[1];
+    x1 = cc[0].unk270[2];
+    y1 = cc[0].unk270[3];
+    for (i = 1; i < cc_number_of_players; i++) {
+        x0 = MIN(x0, cc[i].unk270[0]);
+        y0 = MIN(y0, cc[i].unk270[1]);
+        x1 = MAX(x1, cc[i].unk270[2]);
+        y1 = MAX(y1, cc[i].unk270[3]);
+    }
+    if ((x1 <= x0) || (y1 <= y0)) {
+        return;
+    }
+    for (k = 0; k < 4; k++) {
+        ss_fs_saved270[k] = cc[0].unk270[k];
+    }
+    ss_fs_saved278 = cc[0].unk278;
+    ss_fs_saved27A = cc[0].unk27A;
+    ss_fs_saved280 = cc[0].unk280;
+    ss_fs_cc = cc;
+    ss_fs_map = current_map;
+    cc[0].unk270[0] = x0;
+    cc[0].unk270[1] = y0;
+    cc[0].unk270[2] = x1;
+    cc[0].unk270[3] = y1;
+    cc[0].unk278 = x1 - x0;
+    cc[0].unk27A = y1 - y0;
+    cc[0].unk280 = (f32)cc[0].unk278 / (f32)cc[0].unk27A;
+    ss_fs_active = 1;
+    recomp_printf("[SS] t=0 m=%d np=%d p=* ev=dialogfs on=1 cs=%d r0=%d,%d,%d,%d saved=%d,%d,%d,%d\n",
+        (int)current_map, (int)cc_number_of_players, (int)is_cutscene_active,
+        (int)x0, (int)y0, (int)x1, (int)y1,
+        (int)ss_fs_saved270[0], (int)ss_fs_saved270[1], (int)ss_fs_saved270[2], (int)ss_fs_saved270[3]);
+}
+
+/* @recomp: Splitscreen probe (2026-11-01) - "player 2's camera is always tilted slightly off
+ * horizontal" (user, 3 players). Roll in the view comes from the up vector the camera tick writes
+ * into character_change_array[CaaD->unkFB].look_at_up_* (func_global_asm_8061DBD4, called from
+ * code_8F4B0.c:678), and that tick eases the camera's z_rotation toward its TRACKED actor's
+ * (CaaD->unk0) z_rotation. So per player: the up vector (x1000), the camera's and the Kong's
+ * z_rotation, the camera's owner index unkFB, whether the tracked actor is this player's own
+ * Kong, and the viewport/aspect. A heartbeat every 120 frames per player, gated on
+ * cc_number_of_players >= 2 so Kong Battle records the same fields as a baseline. Remove once
+ * settled. */
+static void ss_cam_probe(void) {
+    static u32 ss_cp_frame = 0;
+    CharacterChange *cc;
+    Actor *pl;
+    Actor *cam;
+    CameraPaad *caad;
+    s32 i;
+
+    if ((cc_number_of_players < 2) || (character_change_array == NULL)) {
+        return;
+    }
+    ss_cp_frame++;
+    if ((ss_cp_frame % 120) != 0) {
+        return;
+    }
+    for (i = 0; i < cc_number_of_players; i++) {
+        cc = &character_change_array[i];
+        pl = cc->playerPointer;
+        if (!cc->does_player_exist || (pl == NULL)) {
+            continue;
+        }
+        cam = pl->PaaD->unk104;
+        caad = (cam != NULL) ? cam->CaaD : NULL;
+        recomp_printf("[SS] t=0 m=%d np=%d p=%d ev=camroll adv=%d up=%d,%d,%d camz=%d kongz=%d own=%d trk_self=%d trk=%X r=%d,%d,%d,%d asp=%d fovy=%d\n",
+            (int)current_map, (int)cc_number_of_players, (int)i, (int)gameIsInAdventureMode(),
+            (int)(cc->look_at_up_x * 1000.0f), (int)(cc->look_at_up_y * 1000.0f), (int)(cc->look_at_up_z * 1000.0f),
+            (cam != NULL) ? (int)cam->z_rotation : -99999, (int)pl->z_rotation,
+            (caad != NULL) ? (int)caad->unkFB : -1,
+            (caad != NULL) ? (int)(caad->unk0 == pl) : -1,
+            (caad != NULL) ? (u32)caad->unk0 : 0,
+            (int)cc->unk270[0], (int)cc->unk270[1], (int)cc->unk270[2], (int)cc->unk270[3],
+            (int)(cc->unk280 * 1000.0f), (int)cc->fov_y);
+    }
+}
+
+/* Called at the top of the draw, while the overlay queue still holds this frame's entries. */
+static u8 ss_fs_bubble_this_frame = 0;
+
+static void ss_fs_sample(void) {
+    ss_fs_bubble_this_frame = ss_fs_bubble_queued();
+}
+
+/* Called at the end of the draw: decides the layout the NEXT frame is computed and drawn with. */
+static void ss_fs_update(void) {
+    u8 eligible;
+    u8 barrel_scoped;
+    u8 want;
+
+    barrel_scoped = (ss_cs_cam != NULL) && (D_global_asm_807F5D0C == ss_cs_ctrl) && (is_cutscene_active == 1);
+    eligible = ss_adventure_splitscreen() && !barrel_scoped;
+    if (is_cutscene_active != 1) {
+        ss_fs_latched = 0;
+    } else if (ss_fs_bubble_this_frame) {
+        ss_fs_latched = 1;
+    }
+    want = eligible && (ss_fs_bubble_this_frame || ss_fs_latched);
+
+    if (ss_fs_active && ((character_change_array != ss_fs_cc) || (current_map != ss_fs_map))) {
+        /* The array was rebuilt under us (map change): nothing of ours left to undo. */
+        ss_fs_restore();
+    }
+    if (want && !ss_fs_active) {
+        ss_fs_apply();
+    } else if (!want && ss_fs_active) {
+        ss_fs_restore();
+    }
+}
+
+/* @recomp: Splitscreen - the Tag Barrel's overlay belongs in the occupant's tile (2026-11-01).
+ *
+ * Symptom (user, 3P, two screenshots): with player 1 in the barrel the "KONG" banner and arrow
+ * appear in player 3's quarter; with player 3 in it, its quarter shows the Kong-select squeezed to
+ * the old 4:3 part with the world showing at the edge.
+ *
+ * func_global_asm_80683AD8 (the barrel's overlay, queued on text-overlay layer 3 by
+ * func_global_asm_8068412C) lays itself out from the full screen size alone - it reads
+ * D_global_asm_80744490/94 and nothing per viewport (RecompiledFuncs: no unk270, no
+ * cc_player_index) - and draws everything as geometry through the full-screen ortho projection
+ * D_20000C0: displayImage loads matrices (0xDA38) and printText sets a modelview and calls
+ * printStyledText. In single player "the screen" is the barrel's view; in splitscreen its
+ * bottom-centre is simply wherever that falls, which is player 3's quarter.
+ *
+ * Because it is all projected, a viewport moves and scales the whole thing. While it draws, the
+ * current viewport becomes a 4:3 box, the full height of the occupant's tile, centred in that
+ * tile as RT64 widens it: the single-player layout shrinks into the occupant's screen with its
+ * proportions intact, and nothing reaches anyone else's. The box is placed with a CENTER-origin
+ * viewport (RT64 keeps such a viewport 4:3 and positions it as O + (x - O) / s, s = target/4:3
+ * aspect, rt64_framebuffer_renderer.cpp) at x = O + (tile centre - O) * s, which lands on the
+ * centre of the tile's widened area (tiles widen linearly, G_EX_ORIGIN_TILED). Its width is the
+ * tile height's 4:3, capped by the tile's real width (tile width * s). Viewport and scissor are
+ * pushed and popped around the one call. The occupant is the player in the barrel state
+ * (control_state 0x42, as ss_viewport_draw_flags uses); with none, the overlay draws as vanilla.
+ *
+ * REVISED 2026-11-01 after a play-test screenshot (player 2 in the barrel): the two arrows landed
+ * in the box (x~100-690 px, matching the formula above), but "TINY KONG" was centred on the WHOLE
+ * window (x~785). The text is drawn as screen-space rectangles, which ignore the viewport, so a
+ * viewport box can move only half of the overlay. Now everything gets the same TRANSLATION
+ * instead: while the overlay draws, D_global_asm_80744490/94 (the screen size it lays itself out
+ * from) are the box's size - th * 4/3 by th, the tile's height in 4:3, capped by the tile's real
+ * width - so it lays out into a box-sized screen at its native scale. That box is moved onto the
+ * occupant's tile by one offset applied to both kinds of draw: gEXSetRectAlign (rectangles) and
+ * gEXSetViewportAlign on a full-screen viewport (projected geometry; the ortho D_20000C0 was built
+ * from the real screen size at frame start, so geometry is 1:1). Both use a CENTER origin, which
+ * RT64 keeps 4:3 and positions as O + (x + shift - O) / s; shift = O + s * (tile centre - O) -
+ * box width / 2 puts the box's centre on the centre of the tile's widened area. */
+extern Gfx *func_global_asm_80683AD8(Gfx *dl, Actor *arg1);
+static Vp ss_barrel_vp[2];
+
+static Gfx *ss_barrel_overlay(Gfx *dl, SsTextOverlayEntry *e) {
+    s32 i, p = -1;
+    s32 ui_w, ui_h;
+    s16 x0, y0, x1, y1;
+    f32 s, th, tw, vw, tc, xc;
+    s32 w = D_global_asm_80744490;
+    Vp *vp;
+
+    for (i = 0; i < cc_number_of_players; i++) {
+        Actor *pl = character_change_array[i].playerPointer;
+        if (character_change_array[i].does_player_exist && (pl != NULL) && (pl->control_state == 0x42)) {
+            p = i;
+            break;
+        }
+    }
+    if (p < 0) {
+        return e->fn(dl, e->actor);
+    }
+    x0 = character_change_array[p].unk270[0];
+    y0 = character_change_array[p].unk270[1];
+    x1 = character_change_array[p].unk270[2];
+    y1 = character_change_array[p].unk270[3];
+    recomp_get_ui_bounds(&ui_w, &ui_h);
+    s = (f32)ui_w / 320.0f;
+    if (s < 1.0f) {
+        s = 1.0f;
+    }
+    th = (f32)(y1 - y0);
+    tw = (f32)(x1 - x0);
+    vw = th * (4.0f / 3.0f);
+    if (vw > tw * s) {
+        vw = tw * s;
+    }
+    tc = (f32)(x0 + x1) * 0.5f;
+    /* Box's left edge in layout coordinates moves to here (see the revision note above). */
+    xc = (f32)(w / 2) + (tc - (f32)(w / 2)) * s - vw * 0.5f;
+    {
+        s32 offx = (s32)((xc - (f32)(w / 2)) * 4.0f);
+        s32 offy = (s32)y0 * 4;
+        s16 h = D_global_asm_80744494;
+
+        /* A full-screen viewport, moved by the same offset as the rectangles. */
+        vp = &ss_barrel_vp[D_global_asm_807444FC & 1];
+        vp->vp.vscale[0] = (s16)(w * 2);
+        vp->vp.vscale[1] = (s16)(h * 2);
+        vp->vp.vscale[2] = G_MAXZ / 2;
+        vp->vp.vscale[3] = 0;
+        vp->vp.vtrans[0] = (s16)(w * 2);
+        vp->vp.vtrans[1] = (s16)(h * 2);
+        vp->vp.vtrans[2] = G_MAXZ / 2;
+        vp->vp.vtrans[3] = 0;
+
+        gEXPushViewport(dl++);
+        gEXPushScissor(dl++);
+        gEXSetScissor(dl++, G_SC_NON_INTERLACE, G_EX_ORIGIN_LEFT, G_EX_ORIGIN_RIGHT, 0, 0, 0, h);
+        gEXSetViewportAlign(dl++, G_EX_ORIGIN_CENTER, offx, offy);
+        gSPViewport(dl++, vp);
+        /* The viewport align stays set until the overlay is done: printStyledText calls
+         * func_global_asm_805FD030, which runs the static D_1000020 / D_1000030 display list and
+         * that re-issues the full-screen viewport. RT64 applies the align when a viewport is
+         * LOADED (rt64_rsp.cpp:899), so a reset here left the text on the unshifted viewport -
+         * the 2026-11-01 screenshot: arrows (displayImage, no 805FD030) in player 2's tile, the
+         * Kong name laid out for the box but drawn at the screen's top-left, in player 1's. */
+        gEXSetRectAlign(dl++, G_EX_ORIGIN_CENTER, G_EX_ORIGIN_CENTER, offx, offy, offx, offy);
+
+        D_global_asm_80744490 = (s16)vw;
+        D_global_asm_80744494 = (s16)th;
+        dl = e->fn(dl, e->actor);
+        D_global_asm_80744490 = (s16)w;
+        D_global_asm_80744494 = h;
+
+        gDPPipeSync(dl++);
+        gEXSetViewportAlign(dl++, G_EX_ORIGIN_NONE, 0, 0);
+        gEXSetRectAlign(dl++, G_EX_ORIGIN_NONE, G_EX_ORIGIN_NONE, 0, 0, 0, 0);
+        gEXPopScissor(dl++);
+        gEXPopViewport(dl++);
+    }
+    return dl;
+}
+
+/* @recomp: Splitscreen - the text-overlay drain, so the barrel overlay above can be wrapped.
+ * Body verbatim from code_8F4B0.c:817-839 (matched); only that one entry's call differs, and
+ * only in Adventure splitscreen. */
+RECOMP_PATCH Gfx *func_global_asm_8068C20C(Gfx *dl, u8 arg1) {
+    s32 j;
+    u8 i;
+    u8 k;
+
+    i = D_global_asm_807501E0;
+
+    while (i) {
+        j = i - 1;
+        k = j;
+        i = j;
+        if (arg1 == D_global_asm_807FC630[k].layer) {
+            gDPPipeSync(dl++);
+            if ((D_global_asm_807FC630[i].fn == func_global_asm_80683AD8) && ss_adventure_splitscreen()) {
+                dl = ss_barrel_overlay(dl, &D_global_asm_807FC630[i]);
+            } else {
+                dl = D_global_asm_807FC630[i].fn(dl, D_global_asm_807FC630[i].actor);
+            }
+        }
+    }
+
+    if (arg1 == 7) {
+        D_global_asm_807501E0 = 0;
+    }
+    return dl;
+}
+
 // @recomp: General gfx loop
 RECOMP_PATCH void func_global_asm_805FD088(Struct805FD088 *arg0, Gfx **arg1, Gfx **arg2) {
     Gfx *dl; // 114
@@ -2970,6 +4862,7 @@ RECOMP_PATCH void func_global_asm_805FD088(Struct805FD088 *arg0, Gfx **arg1, Gfx
 
     dl = D_global_asm_8076A050[D_global_asm_807444FC];
     dl_0 = &arg0->dl[0];
+    ss_seg2_base = arg0; /* @recomp: Splitscreen - see ss_seg2_per_viewport */
     gSPPerspNormalize(dl_0++, D_global_asm_8076A09C);
     gSPClipRatio(dl_0++, FRUSTRATIO_3);
     gSPSegment(dl++, 0x00, 0x00000000);
@@ -3016,7 +4909,29 @@ RECOMP_PATCH void func_global_asm_805FD088(Struct805FD088 *arg0, Gfx **arg1, Gfx
         gDPSetCycleType(dl++, G_CYC_1CYCLE);
         gSPClearGeometryMode(dl++, G_ZBUFFER | G_SHADE | G_CULL_BOTH | G_FOG | G_LIGHTING | G_TEXTURE_GEN | G_TEXTURE_GEN_LINEAR | G_LOD | G_SHADING_SMOOTH | G_CLIPPING | 0x0040F9FA)
         gSPSetGeometryMode(dl++, G_SHADE | G_CULL_BACK | G_SHADING_SMOOTH);
-        dl = func_global_asm_8062BF24(dl, arg0);
+        /* @recomp: Splitscreen - full-screen dialogue: note whether a text bubble is queued
+         * (the queue is emptied by the layer-7 pass below), and while the switch is on draw
+         * only viewport 0 - see ss_fs_update. AB4 is restored straight after the loop. */
+        ss_fs_sample();
+        {
+            u8 ss_ab4 = D_global_asm_80750AB4;
+            if (ss_fs_active) {
+                D_global_asm_80750AB4 = 1;
+            }
+            dl = func_global_asm_8062BF24(dl, arg0);
+            D_global_asm_80750AB4 = ss_ab4;
+        }
+        /* @recomp: Splitscreen - end the tiled-viewport alignment func_global_asm_8062C29C set
+         * for each tile (patches_main.c), so the full-screen passes below get a normal viewport. */
+        if (cc_number_of_players >= 2) {
+            gEXSetViewportAlign(dl++, G_EX_ORIGIN_NONE, 0, 0);
+        }
+        /* @recomp: Splitscreen - the viewport loop left segment 2 on the last viewport's
+         * per-player copy (ss_seg2_per_viewport); hand the full-screen passes below the vanilla
+         * block back. */
+        if (cc_number_of_players >= 2) {
+            gSPSegment(dl++, 0x02, osVirtualToPhysical(arg0));
+        }
         dl = func_global_asm_80701CA0(dl);
         if (cc_number_of_players == 1) {
             dl = func_global_asm_807007B8(dl);
@@ -3065,6 +4980,33 @@ RECOMP_PATCH void func_global_asm_805FD088(Struct805FD088 *arg0, Gfx **arg1, Gfx
             character_change_array->unk280 = (f32) character_change_array->unk278 / (f32) character_change_array->unk27A;
             gDPPipeSync(dl++);
             gDPSetRenderMode(dl++, G_RM_OPA_SURF, G_RM_OPA_SURF2);
+        } else if ((cc_number_of_players >= 2) && (D_global_asm_8076A0B3 != 0)) {
+            /* @recomp: Splitscreen - let the letterbox fade-out counter run down (2026-11-01).
+             *
+             * Symptom (user, 3P): stuck in the Tag Barrel.
+             *
+             * The cutscene-end function func_global_asm_8061D4E4 sets D_global_asm_8076A0B3 =
+             * 0xFF (code_201B0.c:770) so the bars can fade out, and the ONLY thing that counts it
+             * back down is the `-= 0xF` in the block above - which vanilla gates on single player
+             * (or the single-screen multiplayer mode). In splitscreen it therefore sits at 0xFF
+             * after the first in-map cutscene until another cutscene's start zeroes it
+             * (code_201B0.c:332/344/568). Meanwhile func_global_asm_805FCA64
+             * ("getCutsceneBarState", `!(B1 & 0x10) && !B3`) reads false, and the Tag Barrel's
+             * selection function func_global_asm_806836D0 does nothing until it is true
+             * (`jal 805FCA64` / `beq v0, zero, L_80683A6C` at 0x80683710-18, RecompiledFuncs).
+             * The barrel's own cutscene ends -> B3 = 0xFF -> the barrel waits forever. Ten other
+             * call sites gate on the same predicate, health handling included
+             * (code_10D2D0.c:114/196), so those were frozen after any in-map cutscene too.
+             *
+             * Same step as vanilla, so the same 17 frames from 0xFF; no bars are drawn - the
+             * letterbox resizes character_change_array[0]'s viewport, which splitscreen must not
+             * do. Logged once per run-down; silence after a cutscene means it never started. */
+            if (D_global_asm_8076A0B3 == 0xFF) {
+                recomp_printf("[SS] t=0 m=%d np=%d p=* ev=lbdecay b3=%d b1=%X cs=%d\n",
+                    (int)current_map, (int)cc_number_of_players, (int)D_global_asm_8076A0B3,
+                    (u32)D_global_asm_8076A0B1, (int)is_cutscene_active);
+            }
+            D_global_asm_8076A0B3 = (D_global_asm_8076A0B3 > 0xF) ? (D_global_asm_8076A0B3 - 0xF) : 0;
         }
         if ((D_global_asm_8074447C) || (D_global_asm_80744480) || (D_global_asm_80744484) || (D_global_asm_80744488) || (D_global_asm_8074448C)) {
             temp_v0_6 = func_global_asm_806C7C94(0);
@@ -3148,10 +5090,17 @@ RECOMP_PATCH void func_global_asm_805FD088(Struct805FD088 *arg0, Gfx **arg1, Gfx
         }
         dl = func_global_asm_80709344(dl);
         dl = func_global_asm_806FAB20(dl);
+        /* @recomp: Splitscreen - per-viewport Adventure HUD (806FAB20 is a no-op in
+         * multiplayer); not while one full-screen view is up. */
+        if (!ss_fs_active) {
+            dl = ss_adventure_hud(dl);
+        }
         dl = func_global_asm_80714060(dl);
         func_global_asm_806FBC34();
         func_global_asm_8068C0B4();
         func_global_asm_80722280();
+        ss_fs_update(); /* @recomp: Splitscreen - layout for the next frame */
+        ss_cam_probe(); /* @recomp: Splitscreen probe - see ss_cam_probe */
         *arg1 = dl;
         *arg2 = dl_0;
     }
@@ -3380,4 +5329,67 @@ RECOMP_PATCH Gfx *func_global_asm_8068E7B4(Gfx *dl, f32 arg1, f32 arg2, s32 seco
         dl = pop_model_matrix_group(dl);
     }
     return dl;
+}
+/* @recomp: Splitscreen - Troff 'n' Scoff's feeding pad asks about the player standing on it
+ * (2026-11-01).
+ *
+ * Symptom (user): the hippo pad works in single player, does nothing in 3P - for player 1 too.
+ *
+ * Measured (ev=propcond, us.toml probe on func_global_asm_8063EA14, map 42): the pad is prop 0.
+ * Its feed block is gated by three conditions; with player 1 (onpad=1) and then player 3
+ * (onpad=4) standing on it, 0x0D(2) "a player is locked to this pad" = 1 and 0x01(1) "pad is
+ * idle" = 1, but 0x06(9) = 0 every time. 0x06 calls D_global_asm_80748048[args[0]], and entry 9
+ * (read from donkeykong64.decompressed.us.z64 at the table's ROM offset) is this function:
+ * "does the player hold coloured bananas for this level". It reads PlayerProgress
+ * [cc_player_index] and current_character_index[cc_player_index] - whichever viewport index
+ * happens to be current during the object update, not whoever is on the pad - and in co-op every
+ * player's coloured bananas live in record 0 (the 806F833C HUD redirect in us.toml /
+ * changeCollectableCount), so any other record reads 0.
+ *
+ * So in Adventure splitscreen: record 0, and the Kong of the player standing on this pad
+ * (arg1 is the prop id, the same identity test condition 0x0D uses: unk10C == prop, lock byte
+ * engaged; the lock byte alone breaks ties - see the pad-warp notes in us.toml). If nobody
+ * matches, the first player's Kong. Body otherwise verbatim (propScripts.c:3459-3462, matched). */
+extern u8 current_character_index[];
+RECOMP_PATCH u8 func_global_asm_8064F358(s32 arg0, s32 arg1, s32 arg2, s32 arg3) {
+    PlayerProgress *temp = &D_global_asm_807FC950[cc_player_index];
+    /* SS-INSTR BEGIN */
+    if (ss_adventure_splitscreen()) {
+        s32 i, k = -1, weak = -1;
+
+        for (i = 0; i < cc_number_of_players; i++) {
+            Actor *pl = character_change_array[i].playerPointer;
+            if (!character_change_array[i].does_player_exist || (pl == NULL) || (pl->unk10C != (s16)arg1)) {
+                continue;
+            }
+            if (pl->locked_to_pad != 0) {
+                k = i;
+                break;
+            }
+            if (weak < 0) {
+                weak = i;
+            }
+        }
+        if (k < 0) {
+            k = (weak >= 0) ? weak : 0;
+        }
+        {
+            /* Probe (2026-11-01): user reports the pad still only works for player 1. Log who was
+             * asked about and what their Kong holds, on change, so "player 2's Kong has no
+             * bananas of its own" is told apart from "the wrong player/Kong is checked". */
+            static s32 ss_last = -1;
+            u8 kong = current_character_index[k];
+            s32 n = D_global_asm_807FC950[0].character_progress[kong].coloured_bananas[getLevelIndex(D_global_asm_8076A0AB, 0)];
+            s32 key = (k << 16) | (kong << 12) | (n & 0xFFF) | ((arg1 & 0xFF) << 20);
+            if (key != ss_last) {
+                ss_last = key;
+                recomp_printf("[SS] t=0 m=%d np=%d p=%d ev=padbananas prop=%d kong=%d n=%d strong=%d\n",
+                    (int)current_map, (int)cc_number_of_players, (int)k, (int)arg1, (int)kong, (int)n,
+                    (weak < 0 || k != weak) ? 1 : 0);
+            }
+            return n > 0;
+        }
+    }
+    /* SS-INSTR END */
+    return temp->character_progress[current_character_index[cc_player_index]].coloured_bananas[getLevelIndex(D_global_asm_8076A0AB, 0)] > 0;
 }

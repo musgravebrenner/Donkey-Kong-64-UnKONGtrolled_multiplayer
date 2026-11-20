@@ -72,3 +72,11 @@ gamecontrollerdb.txt
 # Just linux things
 build.log
 DK64Recompiled
+# Splitscreen fork: local toolchain and build outputs
+LLVM.tar.xz
+portable-llvm/
+mods_out/
+mods_out_verbose/
+mods/*/build/
+*.nrm
+__pycache__/
