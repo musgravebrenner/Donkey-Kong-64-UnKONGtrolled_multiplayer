@@ -115,7 +115,19 @@ static void add_general_options(recomp::config::Config &config) {
         lightning_flash_options,
         dk64::LightningFlashMode::Reduced
     );
-    
+    // Update check (splitscreen fork, 2026-12-19). Read once at startup by
+    // dk64::update_check::start(), so a change applies from the next launch.
+    static EnumOptionVector update_check_options = {
+        {dk64::UpdateCheckMode::Off, "Off", "Off"},
+        {dk64::UpdateCheckMode::On, "On", "On"}
+    };
+    config.add_enum_option(
+        dk64::configkeys::general::update_check,
+        "Check for Updates",
+        "When the game starts, asks GitHub whether a newer release of the splitscreen co-op build is out, and if so offers to open its download page. One request to api.github.com per launch; nothing is downloaded automatically.<br />Takes effect from the next launch.",
+        update_check_options,
+        dk64::UpdateCheckMode::On
+    );
 }
 
 template <typename T = uint32_t>
@@ -246,6 +258,10 @@ static void add_technical_options(recomp::config::Config &config) {
         multiplayer_options,
         dk64::MultiplayerEnabled::Off
     );
+}
+
+dk64::UpdateCheckMode dk64::get_update_check_mode() {
+    return get_general_config_enum_value<dk64::UpdateCheckMode>(dk64::configkeys::general::update_check);
 }
 
 dk64::MultiplayerEnabled dk64::get_multiplayer_enabled() {

@@ -39,6 +39,7 @@
 #include "recompinput/profiles.h"
 #include "donk_config.h"
 #include "dk64_autotest.h"
+#include "dk64_update_check.h"
 #include "donk_sound.h"
 #include "donk_draw.h"
 #include "donk_support.h"
@@ -716,6 +717,19 @@ void on_launcher_init(recompui::LauncherMenu *menu) {
 
     menu->remove_default_title();
 
+    // Splitscreen fork: this build's own version, just above the engine's "v1.0.2" label, which
+    // RecompFrontend's LauncherMenu draws bottom-left (Body typography: 20 dp line at bottom 4 dp,
+    // so 28 dp leaves a 4 dp gap). The engine version itself is left alone: mods compare their
+    // minimum_recomp_version against it (librecomp mods.cpp:616).
+    recompui::Label *splitscreen_version = recompui::get_current_context().create_element<recompui::Label>(
+        menu,
+        std::string("Splitscreen Co-op v") + dk64::update_check::current_version,
+        recompui::LabelStyle::Small
+    );
+    splitscreen_version->set_position(recompui::Position::Absolute);
+    splitscreen_version->set_bottom(28.0f, recompui::Unit::Dp);
+    splitscreen_version->set_left(4.0f, recompui::Unit::Dp);
+
     dk64::launcher_animation_setup(menu);
 }
 
@@ -1075,8 +1089,15 @@ int main(int argc, char** argv) {
 
     dk64::init_config();
 
+    // Splitscreen fork: ask GitHub for a newer release while the window comes up. Needs the
+    // config loaded (the "Check for Updates" setting); the prompt itself waits for the launcher.
+    dk64::update_check::start();
+
     recompui::register_launcher_init_callback(on_launcher_init);
-    recompui::register_launcher_update_callback(dk64::launcher_animation_update);
+    recompui::register_launcher_update_callback([](recompui::LauncherMenu* menu) {
+        dk64::launcher_animation_update(menu);
+        dk64::update_check::poll_and_prompt();
+    });
 
     recomp::rsp::callbacks_t rsp_callbacks{
         .get_rsp_microcode = get_rsp_microcode,

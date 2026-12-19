@@ -32,6 +32,14 @@ USAGE
     python tools/ss_autotest.py --all --players 2     # every scenario, one build, a summary
     python tools/ss_autotest.py --list                # scenarios the mod defines
     python tools/ss_autotest.py coop_smoke --no-build --save path\\to\\DK64.bin
+    python tools/ss_autotest.py --launcher --capture 20   # launcher UI only, window grab at 20 s
+
+--launcher starts the exe WITHOUT --game dk64, so it stays on the launcher and no scenario ever
+runs. It is for launcher-side UI such as the update prompt (README base change 12): set
+DK64_UPDATE_CHECK=force in this shell, since the check is otherwise off in autotest runs. The
+engine watchdog ends the run as NO_MOD at its 120 s boot limit; in this mode that is the expected
+end and exits 0. --capture N saves autotest_runs/<run>/window.png N seconds after launch, taken
+with PrintWindow on the game's own window handle, so nothing else on the screen can appear in it.
 
 The save: on first use the user's current save is copied to autotest_runs/fixture_DK64.bin and
 every later run starts from that copy, so a verdict cannot change because the user played on.
@@ -156,7 +164,111 @@ def resolve_save(repo, user_dir, explicit, refresh):
     return pinned if os.path.isfile(pinned) else None
 
 
-def run_one(repo, scenario, players, timeout, exe, nrm, save, user_dir):
+def capture_window(pid, path):
+    """Save the game's window as a PNG, via PrintWindow(PW_CLIENTONLY | PW_RENDERFULLCONTENT) on
+    the process's own top-level window: it renders that window's content into a bitmap, so other
+    windows on the screen can never end up in the image (a screen grab of the window's rectangle
+    could). Returns a short status string."""
+    import ctypes
+    import struct
+    import zlib
+    from ctypes import wintypes
+
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    gdi32 = ctypes.WinDLL("gdi32", use_last_error=True)
+    try:
+        user32.SetProcessDPIAware()   # real pixel sizes, not DPI-virtualised ones
+    except AttributeError:
+        pass
+    # Handles are 64-bit: without these, ctypes truncates them to int.
+    WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    user32.EnumWindows.argtypes = [WNDENUMPROC, wintypes.LPARAM]
+    user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+    user32.IsWindowVisible.argtypes = [wintypes.HWND]
+    user32.GetClientRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+    user32.GetDC.argtypes = [wintypes.HWND]
+    user32.GetDC.restype = wintypes.HDC
+    user32.ReleaseDC.argtypes = [wintypes.HWND, wintypes.HDC]
+    user32.PrintWindow.argtypes = [wintypes.HWND, wintypes.HDC, wintypes.UINT]
+    gdi32.CreateCompatibleDC.argtypes = [wintypes.HDC]
+    gdi32.CreateCompatibleDC.restype = wintypes.HDC
+    gdi32.CreateCompatibleBitmap.argtypes = [wintypes.HDC, ctypes.c_int, ctypes.c_int]
+    gdi32.CreateCompatibleBitmap.restype = wintypes.HBITMAP
+    gdi32.SelectObject.argtypes = [wintypes.HDC, wintypes.HGDIOBJ]
+    gdi32.SelectObject.restype = wintypes.HGDIOBJ
+    gdi32.GetDIBits.argtypes = [wintypes.HDC, wintypes.HBITMAP, wintypes.UINT, wintypes.UINT,
+                                ctypes.c_void_p, ctypes.c_void_p, wintypes.UINT]
+    gdi32.DeleteObject.argtypes = [wintypes.HGDIOBJ]
+    gdi32.DeleteDC.argtypes = [wintypes.HDC]
+
+    found = []
+
+    def on_window(hwnd, _lparam):
+        owner = wintypes.DWORD()
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(owner))
+        if owner.value == pid and user32.IsWindowVisible(hwnd):
+            found.append(hwnd)
+        return True
+
+    user32.EnumWindows(WNDENUMPROC(on_window), 0)
+
+    def client_size(hwnd):
+        r = wintypes.RECT()
+        user32.GetClientRect(hwnd, ctypes.byref(r))
+        return r.right - r.left, r.bottom - r.top
+
+    if not found:
+        return "no visible window for pid %d" % pid
+    hwnd = max(found, key=lambda h: client_size(h)[0] * client_size(h)[1])
+    w, h = client_size(hwnd)
+    if w <= 0 or h <= 0:
+        return "window has an empty client area"
+
+    class BITMAPINFOHEADER(ctypes.Structure):
+        _fields_ = [("biSize", wintypes.DWORD), ("biWidth", wintypes.LONG), ("biHeight", wintypes.LONG),
+                    ("biPlanes", wintypes.WORD), ("biBitCount", wintypes.WORD),
+                    ("biCompression", wintypes.DWORD), ("biSizeImage", wintypes.DWORD),
+                    ("biXPelsPerMeter", wintypes.LONG), ("biYPelsPerMeter", wintypes.LONG),
+                    ("biClrUsed", wintypes.DWORD), ("biClrImportant", wintypes.DWORD)]
+
+    win_dc = user32.GetDC(hwnd)
+    mem_dc = gdi32.CreateCompatibleDC(win_dc)
+    bitmap = gdi32.CreateCompatibleBitmap(win_dc, w, h)
+    previous = gdi32.SelectObject(mem_dc, bitmap)
+    printed = user32.PrintWindow(hwnd, mem_dc, 0x1 | 0x2)
+    header = BITMAPINFOHEADER(ctypes.sizeof(BITMAPINFOHEADER), w, -h, 1, 32, 0, 0, 0, 0, 0, 0)  # top-down BGRA
+    pixels = ctypes.create_string_buffer(w * h * 4)
+    rows = gdi32.GetDIBits(mem_dc, bitmap, 0, h, pixels, ctypes.byref(header), 0)
+    gdi32.SelectObject(mem_dc, previous)
+    gdi32.DeleteObject(bitmap)
+    gdi32.DeleteDC(mem_dc)
+    user32.ReleaseDC(hwnd, win_dc)
+    if not printed or rows != h:
+        return "PrintWindow failed (printed=%d rows=%d)" % (printed, rows)
+
+    data = pixels.raw
+    raw = bytearray()
+    for y in range(h):
+        row = data[y * w * 4:(y + 1) * w * 4]
+        rgb = bytearray(w * 3)
+        rgb[0::3] = row[2::4]
+        rgb[1::3] = row[1::4]
+        rgb[2::3] = row[0::4]
+        raw.append(0)       # PNG filter type: none
+        raw += rgb
+
+    def chunk(kind, body):
+        return (struct.pack(">I", len(body)) + kind + body +
+                struct.pack(">I", zlib.crc32(kind + body) & 0xFFFFFFFF))
+
+    png = (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)) +
+           chunk(b"IDAT", zlib.compress(bytes(raw), 6)) + chunk(b"IEND", b""))
+    with open(path, "wb") as f:
+        f.write(png)
+    return "saved %dx%d to %s" % (w, h, path)
+
+
+def run_one(repo, scenario, players, timeout, exe, nrm, save, user_dir, launcher=False, capture=None):
     """One launch of one scenario. Returns (verdict, result dict, log path)."""
     # In the repo, NOT under %LOCALAPPDATA%: `python` here is the Microsoft Store build, an MSIX
     # package, and Windows silently redirects a packaged app's NEW folders under AppData\Local
@@ -195,11 +307,21 @@ def run_one(repo, scenario, players, timeout, exe, nrm, save, user_dir):
 
     t0 = time.time()
     with open(os.path.join(run_dir, "stdout.txt"), "wb") as so, open(os.path.join(run_dir, "stderr.txt"), "wb") as se:
-        proc = subprocess.Popen([exe, "--game", "dk64"], cwd=repo, env=env, stdout=so, stderr=se)
+        args = [exe] if launcher else [exe, "--game", "dk64"]
+        proc = subprocess.Popen(args, cwd=repo, env=env, stdout=so, stderr=se)
         # The engine watchdog ends the run itself at the timeout at the latest; this grace only
         # covers that watchdog failing. Terminating here is the one place this script ends a
         # process, and it is the child it started, by its handle.
         grace = timeout + 90
+        if capture is not None:
+            try:
+                proc.wait(timeout=capture)
+            except subprocess.TimeoutExpired:
+                try:
+                    status = capture_window(proc.pid, os.path.join(run_dir, "window.png"))
+                except Exception as e:      # a failed grab must not lose the run's verdict
+                    status = "capture failed: %s" % e
+                print("capture  : %s" % status)
         try:
             code = proc.wait(timeout=grace)
             killed = False
@@ -227,6 +349,15 @@ def run_one(repo, scenario, players, timeout, exe, nrm, save, user_dir):
     for line in tests[-80:] if tests else ["(none - the scenario never logged a check)"]:
         print(line)
     print()
+
+    if os.path.isfile(log):
+        updates = [l.rstrip() for l in open(log, "r", encoding="utf-8", errors="replace")
+                   if l.startswith("[update]")]
+        if updates:
+            print("---- update checker ----")
+            for line in updates:
+                print(line)
+            print()
 
     if verdict not in ("PASS", "FAIL"):
         # The game's own last words: a missing ROM, a mod that failed to load, an SDL error.
@@ -275,6 +406,10 @@ def main():
                     help="re-pin the fixture from the user's current save")
     ap.add_argument("--no-build", action="store_true", help="run the current build as it is")
     ap.add_argument("--list", action="store_true", help="list the scenarios the mod defines")
+    ap.add_argument("--launcher", action="store_true",
+                    help="stay on the launcher (no --game): for launcher UI such as the update prompt")
+    ap.add_argument("--capture", type=float, metavar="SECONDS",
+                    help="save the game window to <run>/window.png this many seconds after launch")
     args = ap.parse_args()
     # The subprocesses below (ss_deploy, ss_logcheck, ss_crash) write straight to the console;
     # without line buffering their output lands above this script's own buffered lines.
@@ -286,7 +421,10 @@ def main():
         for name, _fn, desc in list_scenarios(repo):
             print("  %-24s %s" % (name, desc))
         return 0
-    if args.all:
+    if args.launcher:
+        # No scenario ever runs on the launcher; the name only labels the run folder.
+        scenarios = [args.scenario or "launcher"]
+    elif args.all:
         scenarios = known
     elif args.scenario:
         if args.scenario not in known:
@@ -319,8 +457,16 @@ def main():
             print("#" * 72)
             print("# %s" % sc)
             print("#" * 72)
-        verdict, res, log = run_one(repo, sc, args.players, args.timeout, exe, nrm, save, user_dir)
+        verdict, res, log = run_one(repo, sc, args.players, args.timeout, exe, nrm, save, user_dir,
+                                    launcher=args.launcher, capture=args.capture)
         results.append((sc, verdict, res, log))
+
+    if args.launcher:
+        # The watchdog's 120 s boot limit is the expected end on the launcher.
+        ok = all(v == "NO_MOD" for _s, v, _r, _l in results)
+        print("launcher mode: %s" % ("ended NO_MOD at the boot limit, as expected" if ok else
+                                     "did NOT end as NO_MOD - read the output above"))
+        return 0 if ok else 2
 
     if len(results) > 1:
         print()

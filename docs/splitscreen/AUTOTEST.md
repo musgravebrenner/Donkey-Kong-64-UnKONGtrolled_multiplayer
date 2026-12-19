@@ -67,6 +67,16 @@ The engine is switched on by environment variables. Their full contract is in th
 While autotest is on, only the virtual pads exist: every controller read and controller count
 answers from them. Real pads and the keyboard can't disturb a run.
 
+The update checker (README base change 12) is off in every autotest run and logs
+`[update] off: autotest run`. To test it, set `DK64_UPDATE_CHECK=force` in the shell that
+starts the runner, since the runner passes its environment through. Add
+`DK64_UPDATE_CHECK_VERSION=0.9.0-alpha` to make it find a newer release. The run log then shows
+the `[update]` decision. A scenario run never shows the prompt, because `--game dk64` skips the
+launcher. To check the prompt itself, run `ss_autotest.py --launcher --capture 25`. It starts on
+the launcher and saves `window.png` in the run folder after 25 s, taken with `PrintWindow` on the
+game's own window, so no other window can appear in it. The engine watchdog then ends the run as
+`NO_MOD` at its 120 s boot limit, which is the expected end in this mode (exit code 0).
+
 **Boot path, measured:** the scenario presses Start through the Nintendo logo, the DK Rap and the
 attract demo, then A on the main menu (`game_mode` 5). Default selections lead into save file 1.
 `ss_autotest.c` traces this through the decomp at `at_boot_step`. DK Isles (map 34) is reached at

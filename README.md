@@ -444,6 +444,52 @@ inert unless the `DK64_AUTOTEST` environment variable is set, so an ordinary lau
 * **`DK64_CRASH_LOG`** gives a run its own crash log.
 * **`recompinput::dbg_flush`** drains the debug log before the process ends.
 
+#### 12. Update checker (2026-12-19)
+
+**`src/game/update_check.cpp`** and **`update_check_logic.cpp`** (new),
+**`include/dk64_update_check.h`**, **`src/main/main.cpp`**, **`src/game/config.cpp`**. When the game
+starts, a background thread asks the GitHub API for this fork's releases. If one tagged
+`splitscreen-v<version>` is newer than the build, the launcher shows a prompt that opens its
+release page. Nothing is downloaded or replaced automatically.
+
+* **Version rules.** Versions follow semver precedence, so `1.0.0-alpha < 1.0.0-alpha.2 <
+  1.0.0-beta < 1.0.0`. A prerelease build is offered every newer release. A stable build is
+  offered only stable ones, so 1.0.0 looks for 1.0.1, 1.1.0 and so on, never an alpha. Upstream's
+  tags (`1.0.2`, `v1.0.5`) and drafts are ignored.
+* **The launcher shows the version.** It reads "Splitscreen Co-op v1.0.0" bottom-left, just above
+  the engine's own "v1.0.2". The engine version is left as it is, because mods compare their
+  `minimum_recomp_version` against it.
+* **When it runs.** It needs no new dependency: libcurl already comes with RecompFrontend (the mod
+  browser), and nlohmann JSON with N64ModernRuntime. The request starts right after
+  `dk64::init_config()`, and the prompt is opened from the launcher's update callback on the UI
+  thread. It waits while another prompt is open, because `open_choice_prompt` would dismiss that
+  prompt by running its cancel action. If the game is started before the reply arrives, nothing is
+  shown until the next launch.
+* **Turning it off.** Settings > General > **Check for Updates** (default On), or
+  `DK64_UPDATE_CHECK=0`. It is also off in every autotest run, so scenarios never depend on the
+  network.
+* **Testing overrides.** `DK64_UPDATE_CHECK=force` runs it even then.
+  `DK64_UPDATE_CHECK_VERSION=0.9.0-alpha` makes the build pretend to be older, which shows the
+  prompt. `DK64_UPDATE_CHECK_URL` points it at another release list. Every decision is logged as
+  an `[update]` line in `dk64_input_debug.log`.
+* **Tests (2026-12-19).** `tests/update_check_logic_test.cpp` is a standalone harness, built with
+  the repo's clang against `update_check_logic.cpp`; its header has the build command. It passed
+  159 checks. They covered the full semver precedence chain from the spec, the 1.0.0 line (1.0.0
+  is offered 1.0.1, but not 1.0.2-rc.1 or upstream's 1.0.3), malformed versions and tags, drafts,
+  prerelease rules, GitHub's rate-limit reply, and the live release list. Inside the real exe,
+  `coop_smoke` with `DK64_UPDATE_CHECK=force DK64_UPDATE_CHECK_VERSION=0.9.0-alpha` logged
+  `newer release: splitscreen-v1.0.0-alpha` over verified HTTPS, and a plain run logged
+  `off: autotest run`. Both runs passed. The prompt was then checked on the launcher itself, with
+  `ss_autotest.py --launcher --capture 25`: the log showed `prompt shown`, the process ran on to the
+  watchdog's boot limit without crashing, and the window capture showed the prompt and the version
+  label laid out correctly.
+
+**Releasing.** Before building a release, set `current_version` in
+`include/dk64_update_check.h` to the new version, then tag the release `splitscreen-v` plus that
+version. If the build keeps the previous version, it offers its own release to everyone who
+installs it as an update. If the version is set above the tag, the build hides the next real
+update.
+
 #### What did *not* need changing
 
 Worth recording so nobody re-investigates these:
@@ -694,8 +740,8 @@ against one boss may be the honest alternative.
 * An in-game player-count preference (Auto / 2 / 3 / 4). The plumbing exists as
   `g_user_player_pref` in `player_alloc.c` but is hard-wired to Auto.
 
-**Development scaffolding still in the alpha builds** (to be removed before a stable release; the
-force-unlock file `zz_test_force_unlock.c` is already gone). The debug log it writes,
+**Development scaffolding still in the release builds** (the force-unlock file
+`zz_test_force_unlock.c` is already gone). The debug log it writes,
 `%LOCALAPPDATA%\DK64Recompiled\dk64_input_debug.log`, is rewritten at every launch:
 * All `dbg_log` / `dbg_start_logging` scaffolding in `lib/RecompFrontend/recompinput`
 * The `recomp_puts` tee in `src/game/recomp_api.cpp` and the `dbg_start_logging()` call in

@@ -22,6 +22,7 @@ namespace dk64 {
             inline const std::string story_skip = "story_skip";
             inline const std::string camera_type = "camera_type";
             inline const std::string lightning_flashes = "lightning_flashes";
+            inline const std::string update_check = "update_check";
         }
 
         namespace sound {
@@ -94,6 +95,13 @@ namespace dk64 {
         On
     };
     MultiplayerEnabled get_multiplayer_enabled();
+
+    // Splitscreen fork: ask GitHub for a newer release at startup (src/game/update_check.cpp).
+    enum class UpdateCheckMode {
+        Off,
+        On
+    };
+    UpdateCheckMode get_update_check_mode();
 
     void open_quit_game_prompt();
 };
