@@ -1,0 +1,212 @@
+# Automated play-testing
+
+A scenario written in the mod plays a situation against the real game with virtual
+controllers, checks game state, and reports PASS or FAIL. One run takes about 45 seconds and
+needs nobody at the keyboard. Added 2026-12-13, when about twenty fixes were waiting for a
+manual play-test.
+
+## Running
+
+```bash
+python mods/dk64_splitscreen_main_game/tools/ss_autotest.py --list
+python mods/dk64_splitscreen_main_game/tools/ss_autotest.py coop_smoke --players 2
+python mods/dk64_splitscreen_main_game/tools/ss_autotest.py coop_warp --players 3 --no-build
+```
+
+| Option | Meaning |
+|---|---|
+| `--players N` | Virtual controllers, 1-4. The mod unlocks enough Kongs on the test save for N players. |
+| `--timeout S` | Scenario timeout in seconds (default 600). |
+| `--save PATH` | Save file to start from. Default: a copy of the user's current save. |
+| `--no-build` | Run the current build without calling `ss_deploy.py` first. |
+
+Exit codes: `0` PASS, `1` FAIL, `2` no verdict.
+
+The runner prints the build's checksums, the scenario's `ev=test` records, the telemetry
+invariants (`ss_logcheck.py check`), and the verdict. Each run keeps its folder in
+`autotest_runs/<time>_<scenario>/` (gitignored, last 10 kept):
+
+| File | Contents |
+|---|---|
+| `dk64_input_debug.log` | The full telemetry log. Feed it to `ss_logcheck.py report <log>` |
+| `result.txt` | The watchdog's verdict, `key=value` |
+| `stdout.txt`, `stderr.txt` | The game's console output: ROM, mod-load and SDL errors land here |
+| `dk64_crash.log` | The crash recorder's entry, if it crashed. `ss_crash.py <path>` names the frames |
+| `home/` | The throwaway app folder: ROM, config copies (sound muted), the .nrm, the save |
+
+## Verdicts
+
+| Verdict | Exit | Meaning |
+|---|---|---|
+| `PASS` | 0 | Finished; every check passed |
+| `FAIL` | 1 | Finished with failed checks; the `ev=test what=check ok=0` lines say which |
+| `TIMEOUT` | 2 | Still running at the timeout; `phase=` says where it stopped |
+| `NO_MOD` | 2 | The mod never ticked: the game did not start or the mod did not load. Read `stdout.txt` |
+| `HANG` | 2 | The mod ticked, then stopped for 30 s: the game thread is stuck |
+| `ERROR` | 2 | The runtime raised an error dialog; `message=` has its text |
+| `CRASH` | 2 | The process died without a result; the crash section names the frames |
+
+A scenario that makes no checks is reported as FAIL, never PASS.
+
+## How it works
+
+| Part | File | Job |
+|---|---|---|
+| Runner | `mods/.../tools/ss_autotest.py` | Builds, makes the throwaway app folder, launches, waits, reports |
+| Engine | `src/game/autotest.cpp` | Virtual pads, watchdog, result file, self-exit. Inert unless `DK64_AUTOTEST` is set |
+| Mod | `mods/.../src/ss_autotest.c` | Boots to save file 1, waits for gameplay, runs the scenario, logs checks |
+
+The engine is switched on by environment variables. Their full contract is in the header of
+`autotest.cpp`:
+
+- `DK64_AUTOTEST` names the scenario.
+- `APP_FOLDER_PATH` points saves, config and mods at the throwaway folder. Windows honours it
+  through the RecompFrontend patch.
+- `--game dk64` (librecomp's own switch) skips the launcher.
+
+While autotest is on, only the virtual pads exist: every controller read and controller count
+answers from them. Real pads and the keyboard can't disturb a run.
+
+**Boot path, measured:** the scenario presses Start through the Nintendo logo, the DK Rap and the
+attract demo, then A on the main menu (`game_mode` 5). Default selections lead into save file 1.
+`ss_autotest.c` traces this through the decomp at `at_boot_step`. DK Isles (map 34) is reached at
+about tick 760.
+
+**Ticks, not frames:** `dk64recomp_every_frame` runs once per game logic tick, about 30 a second.
+The game's own mode timers are written as seconds × 30. Runs measured about 1140 ticks in 42.5 s,
+startup included. Size every limit in ticks.
+
+## Writing a scenario
+
+In `ss_autotest.c`:
+
+1. Write `static s32 sc_<name>(u32 f)`. `f` counts frames since the scenario started; return 1
+   when finished. Drive pads with `at_pad(pad, buttons, x_pct, y_pct)`. They are reset to
+   neutral every frame, so hold an input by setting it every frame.
+2. Record every verdict with `at_check(player, "name", ok, measured, limit)`. The name has no
+   spaces. Always log the measured value and the limit.
+3. Add a row to `s_scenarios`, on one line in the existing shape: the runner reads the table
+   from the source.
+
+Rules, each learned from a run:
+
+- **Calibrate first.** Before the thing under test, check something known to work, so a broken
+  harness fails loudly. `coop_smoke`'s spawn checks do this for everything after them.
+- **Expect walls.** A stick push can be blocked. `coop_smoke` tries four directions. In the
+  first 2P run, player 2's first two directions moved only 32 and 15 units.
+- **Expect loading zones.** In 1P, the DK Isles arrival point is right at the Training Grounds
+  exit. A fixed 45-frame push walked into it, and each reload repeated the push until TIMEOUT.
+  Stop pushing as soon as the distance needed is covered, and treat a map change as evidence.
+- **Wait for gameplay.** `at_gameplay_ready(n)` means Adventure mode, no map change pending, no
+  cutscene, no autowalk, and n players spawned. Re-check it every frame of a measurement.
+- **Use the game's own functions** (`805FF378` for a transition) rather than writing state,
+  unless the scenario says why.
+- **Kong Battle is the baseline** (CLAUDE.md rule 6). A scenario for an Adventure subsystem
+  with a Kong Battle equivalent should run both modes. No Kong Battle boot path exists yet.
+
+## Scenarios
+
+| Scenario | Checks | Status |
+|---|---|---|
+| `coop_smoke` | Player count = controllers, an Actor each, distinct Actors and Kongs, each pad moves only its own Kong | PASS 1P and 2P (2026-12-13, again 2026-12-14 after the PvP fix) |
+| `coop_warp` | Isles → Japes through `805FF378`: everyone arrives within 120 units of player 1, then `coop_smoke` again on Japes | PASS 1P and 2P: player 2 landed 69 units from player 1 |
+| `coop_arrival_health` | Every player has full health (4 per melon) on arrival | PASS 1P-4P since 2026-12-14. Before that it FAILed 2P on every run: player 2's Kong-Battle hitbox hurt player 1, stacked on the same arrival point. Fixed in `80679DC4` (ARCHITECTURE.md, Open row "Player 1 loses a health segment"); `ev=pvp_drop` shows each blocked hit |
+| `coop_bananaport` | Each player in turn is placed on a DK Isles bananaport and presses Z: that player enters the warp (`0x52`) within 45 ticks, lands within 60 of the partner pad, and no other Kong moves more than 25. Player 1 tries the pads nearest the arrival point until one warps; the others then walk off the arrival pad | PASS 1P-4P (2026-12-18). Every warp starts 3 ticks after Z and takes 133-137 ticks |
+| `coop_bananaport_stacked` | The same, but each player stays on the arrival pad while the next one warps | PASS 1P-4P since 2026-12-18. Before that it FAILed 2P: with player 1 standing on pad 19, player 2's Z on its partner 21 was an ordinary crouch. Fixed by the `8063EA14` entry hook (ARCHITECTURE.md, Resolved row "Bananaport dead while another Kong waits on the far pad") |
+| `coop_bananaport_shared` | Every Kong is placed on the source pad and a player other than player 1 presses Z. `pad_shared` proves the others are locked to the same pad first | PASS 1P-4P (2026-12-18). Needs the routing hook to deliver the warp to every player on the pad (`ev=padwarp_also`); no negative control was run |
+| `coop_scoff_feed` | Isles -> Japes -> Troff 'n' Scoff (through the portal's own `805FF9AC`, so the level resolves to Japes). Each player in turn is placed on the feeding pad: Scoff starts within 300 ticks, eats exactly that Kong's 3 bananas, no other Kong's count moves, and the feeding pose (`0x6C`) is that player's. Setup on the throwaway save: Japes fed counts zeroed (the fixture had fed all 60, so Scoff was gone), 3 bananas given to each Kong in play | PASS 1P-4P (2026-12-18) |
+| `coop_scoff_feed_crowd` | The same, with the other Kongs placed beside Scoff (70 units), nearer to him than the Kong on the pad (229) | PASS 1P-4P since 2026-12-18. Before that it FAILed 2P: Scoff ate the bystander's bananas. Fix in ARCHITECTURE.md §5 |
+
+Run `--all --players 2` before and after a change to see what it fixed or broke. The pinned save
+is `autotest_runs/fixture_DK64.bin`, copied from the user's save on first use.
+
+## Telemetry noise in automated runs
+
+The runner prints `ss_logcheck.py check` for every run. In the first runs:
+
+- **COUNT_HOST** fired on the logo and the main menu, which are single player by design. Fixed:
+  it is now gated on `game_mode_copy` (the mode in effect). Gating on `game_mode` was not enough,
+  because confirming a save file sets that to Adventure while the menu is still loaded.
+- **CS_STALL** and **STUCK** (fixed 2026-12-18) both fired on any Kong left standing for 240
+  ticks: player 2 idling in `coop_smoke` from t=765 to t=1008 tripped both. STUCK now needs the
+  stick pushed, and CS_STALL skips the resting states (`0x0C`, `0x0D`, `0x57`, `0x58`); see
+  TELEMETRY.md. Logs from before then carry these false positives.
+- **PAD_SHARED** (fixed 2026-12-18) failed `coop_bananaport_stacked`, where player 2 lands on the
+  pad player 1 waits on. Two Kongs on one pad is legal, so it now needs the two players to be more
+  than 120 apart.
+- **Health divergence** was the arrival-health bug above (fixed 2026-12-14). Note that health is per
+  player by design (ARCHITECTURE.md §6), so the analyser's `MUST_MATCH = ("melons", "health")`
+  will also flag a legitimate hit taken by one player.
+
+## Control states seen in play
+
+Read from the user's 1P session on 2026-12-18 (Isles -> Japes -> Beaver Brawl -> Troff 'n'
+Scoff -> Army Dillo, `ev=state` records only: the `ev=input` recorder was added after it) and from
+the scenarios. Useful when a scenario has to wait for, or rule out, a particular move.
+"Confirmed" means an autotest drove the input and the recorder logged it; the rest are inferred
+from where they appeared in the human session.
+
+| State | Meaning | Basis |
+|---|---|---|
+| `0x0C` | standing | confirmed (no input) |
+| `0x0D` | walking / running | confirmed (stick; the intro autowalk logs `stick=N2 cs=13`) |
+| `0x17` | jump | inferred |
+| `0x1C` | airborne after a jump | inferred |
+| `0x1E` | falling / landing | inferred |
+| `0x2A`, `0x4E` | falling | inferred |
+| `0x31` | knocked back / hurt | inferred (health dropped) |
+| `0x3C` -> `0x3D` -> `0x0C` | crouch (Z), stand back up | confirmed |
+| `0x42` -> `0x45` | inside a barrel, launched | inferred; in a Tag Barrel `kong` changes while in `0x42` |
+| `0x51` -> `0x59` | grab and climb a tree | inferred |
+| `0x52` | bananaport warp, progress 1 -> 2 -> 8 -> 10 -> 14, ~133 ticks | confirmed (Z on an active pad) |
+| `0x57`, `0x58` | swimming | inferred |
+| `0x87` / `0x88` | walking out of / into a loading zone | inferred |
+
+## Bananaport facts
+
+Measured on DK Isles by the `coop_bananaport` runs and the user's 1P session, 2026-12-18:
+
+- **Z on an active pad** goes from `0x0C` to `0x52` in 3 ticks, with no crouch in between. The
+  warp runs progress 1 -> 2 -> 8 -> 10 -> 14 over ~133 ticks. **Z on an inactive pad** is an
+  ordinary crouch: `0x0C -> 0x3C -> 0x3D -> 0x0C`.
+- **On the fixture save**, the two pads nearest the arrival point are inactive: index 22 (type
+  0x212, partner 23 up at y=1200) and index 20 (type 0x210, partner 24). The active pair is 21
+  (2733,500,2348) and 19 (3044,500,978), type 0x211.
+- **The pad script**, identical across DK Isles pads 15-24 apart from ids and flags, is given at
+  `ss_bp_arm_override` in `src/game/recomp_api.cpp`. Standing on pad A writes 20 into its partner
+  B's script state every frame. B then mails the warp (opcode 0x49, type 5) to the player, and
+  the Z press takes it.
+
+The Japes data below was read from the ROM setup files and the decomp on 2026-12-13, before any
+of this was measured:
+
+- **Props:** `Prop *D_global_asm_807F6000`, stride 0x90, count `D_global_asm_80747D70`. Position
+  is at 0x00/0x04/0x08, `object_type` (s16) at 0x84, the setup id at 0x8A. The game's own
+  iterator is `func_global_asm_8063254C(type, &cursor, &x, &y, &z, &unk88, &unk8A)`.
+- **Bananaport types:** 0x210-0x214, two pads each. Which type is which pad number is inferred,
+  not verified.
+- **Japes pads** (x, y, z): 0x214 ids 89/90 at (914, 280, 796) and (1516, 280, 1202). 0x213 ids
+  152/159 at (1492, 280, 1424) and (1521, 790, 2302). 0x212 ids 94/111 at (1599, 280, 2217) and
+  (1697, 280, 3887).
+- **Standing on a pad:** floor collision sets `actor->unk10C` to the prop's id, with
+  `locked_to_pad` (0x110) = 1. The warp is prop-script opcode 0x49, which this fork routes to the
+  player on the pad (`us.toml` hook at 0x80641578). The trigger is crouching (Z) on the pad. A
+  pad activates itself the first time a player stands on it (script block 2: opcode 0x6B sets the
+  pad's own permanent flag, which condition 0x2D tests), and a pair warps only once both pads are activated.
+- **Teleporting a player** (the spawn code's own writes, `806C90C4`): if `locked_to_pad`, first
+  call `func_global_asm_80672C30(actor)`. Then write x/y/z (0x7C/0x80/0x84), `unkA0` = y,
+  `unkAC` = -10000.0f, and `y_rotation` (0xE6) with `unkEE` (0xEE). Writes made from the frame-top
+  callback are seen by that tick's actor update.
+
+## Setup traps (all hit on 2026-12-13)
+
+- **Working directory.** Assets load relative to it on Windows (`get_program_path()` is `""`),
+  so the exe must start from the repo root. Started from `build-cmake/` it aborts with
+  `0xC0000409` just after the GPU device is created. That was the "Claude's launches die in
+  renderer init" belief, which held for three months.
+- **Store Python and `%LOCALAPPDATA%`.** `python` here is an MSIX package. A new folder it
+  creates under `AppData\Local` is silently redirected into its private `Packages\...\LocalCache`.
+  The first run put the ROM there, the game found none, and the run ended NO_MOD. Runs therefore
+  live in the repo.
+- **Output order.** The runner's subprocesses write straight to the console; the runner sets line
+  buffering so their output stays in order.

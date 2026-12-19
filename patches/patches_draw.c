@@ -527,6 +527,7 @@ extern s32 D_global_asm_807FBB64;
 extern Actor *gLastSpawnedActor;
 extern Actor *gCurrentActorPointer;
 
+int ss_adventure_splitscreen(void); /* patches_ui.c */
 RECOMP_PATCH void func_global_asm_80727958(void) {
     Actor *temp_a0;
     Actor *temp_a0_2;
@@ -627,7 +628,52 @@ RECOMP_PATCH void func_global_asm_80727958(void) {
                         }
                     }
                 }
-                if (cc_number_of_players > 1) {
+                /* @recomp: Splitscreen - spawner enemies chase the nearest ACTIVE player (2026-11-28).
+                 * The vanilla multiplayer pick below reads PaaD from character_change_array[0]
+                 * (player 1) on every iteration (code_1295B0.c:826-836; RecompiledFuncs 0x80727D54
+                 * loads the unscaled array base). So while PLAYER 1's post-hit timer unkD4 ran,
+                 * every j "won" and the LAST player was kept: whenever player 1 took a hit, every
+                 * spawner enemy on the map turned toward player 2 (2P) or 4 (4P), however far
+                 * away, for ~100 frames, then snapped back. A knocked-out or personally paused
+                 * player (SS_PAUSE_FREEZE_BIT, PaaD->unk1F4 & 0x20) was still a valid target
+                 * (p24-enemy-retarget-on-p1-iframes, confirmed).
+                 * In Adventure splitscreen: the vanilla rule without that term. Retarget THIS
+                 * enemy (D_807FDC90 = var_s0->tied_actor's aaD, line ~563) to the in-play,
+                 * unfrozen player nearest to it, and only when one is inside vanilla's gate
+                 * (squared distance < min_dist = 999999, ~1000 units). Otherwise leave its target
+                 * alone; the 806B24B8 chase hook still steers it to its nearest player.
+                 * Distance is measured from the enemy, not gCurrentActorPointer: in this spawner
+                 * tick that is the spawner controller, and measuring from it - as a first version
+                 * of this fix did, writing every frame - gave every enemy on the map the same
+                 * target, the player nearest the controller (2026-11-28 fix review,
+                 * gameplay-spawner-target-measured-from-controller). A player in post-hit
+                 * invulnerability is still chased, as the one Kong is in single player. Kong
+                 * Battle keeps the vanilla loop: it is the working baseline. */
+                if ((cc_number_of_players > 1) && ss_adventure_splitscreen()) {
+                    Actor *ss_from = (var_s0->tied_actor != NULL) ? var_s0->tied_actor : gCurrentActorPointer;
+                    s32 ss_best = -1;
+                    f32 ss_best_d = (f32)min_dist;
+                    for (j = 0; j < cc_number_of_players; j++) {
+                        Actor *ss_pl = character_change_array[j].playerPointer;
+                        f32 ss_dz, ss_dx, ss_d;
+                        if (!character_change_array[j].does_player_exist || (ss_pl == NULL)) {
+                            continue;
+                        }
+                        if ((ss_pl->PaaD != NULL) && (ss_pl->PaaD->unk1F4 & 0x20)) {
+                            continue; /* SS_PAUSE_FREEZE_BIT: knocked out or paused */
+                        }
+                        ss_dz = ss_from->z_position - ss_pl->z_position;
+                        ss_dx = ss_from->x_position - ss_pl->x_position;
+                        ss_d = SQ(ss_dz) + SQ(ss_dx);
+                        if (ss_d < ss_best_d) {
+                            ss_best = j;
+                            ss_best_d = ss_d;
+                        }
+                    }
+                    if (ss_best >= 0) {
+                        D_global_asm_807FDC90->unk4 = character_change_array[ss_best].playerPointer;
+                    }
+                } else if (cc_number_of_players > 1) {
                     for (j = 0; j < cc_number_of_players; j++) {
                         PaaD = character_change_array->playerPointer->PaaD;
                         dz = gCurrentActorPointer->z_position - character_change_array[j].playerPointer->z_position;

@@ -22,6 +22,7 @@ and this warns if the exe is newer than the map.
 import os
 import re
 import sys
+import time
 import bisect
 
 
@@ -65,9 +66,26 @@ def resolve(rvas, names, rva):
     return "%s+0x%X" % (names[i], rva - rvas[i])
 
 
+def session_time(header):
+    """The recorder stamps each session in hex local time: '7EA-B-4 13:D' is 2026-11-04 19:13.
+    Returns a POSIX timestamp, or None if the header does not parse."""
+    m = re.search(r"([0-9A-Fa-f]+)-([0-9A-Fa-f]+)-([0-9A-Fa-f]+) ([0-9A-Fa-f]+):([0-9A-Fa-f]+)", header)
+    if not m:
+        return None
+    y, mo, d, h, mi = (int(g, 16) for g in m.groups())
+    try:
+        return time.mktime((y, mo, d, h, mi, 0, 0, 0, -1))
+    except (OverflowError, ValueError):
+        return None
+
+
 def main():
     repo = find_repo()
-    log = os.path.join(os.environ.get("LOCALAPPDATA", ""), "DK64Recompiled", "dk64_crash.log")
+    # A path argument (the autotest runner passes its run's own crash log), else DK64_CRASH_LOG,
+    # else the shared log every ordinary launch appends to.
+    args = [a for a in sys.argv[1:] if not a.startswith("--")]
+    log = (args[0] if args else os.environ.get("DK64_CRASH_LOG") or
+           os.path.join(os.environ.get("LOCALAPPDATA", ""), "DK64Recompiled", "dk64_crash.log"))
     mapf = os.path.join(repo, "build-cmake", "DK64Recompiled.map")
     exe = os.path.join(repo, "build-cmake", "DK64Recompiled.exe")
     if not os.path.isfile(log):
@@ -90,14 +108,26 @@ def main():
         return 0
 
     frame_re = re.compile(r"DK64Recompiled\.exe\+0x([0-9A-Fa-f]+)")
+    map_built = os.path.getmtime(mapf)
     for s in sessions:
-        print("=== session start" + s.split("\n", 1)[0])
+        header = s.split("\n", 1)[0]
+        print("=== session start" + header)
+        # Names come from the CURRENT map, so they are only right for a crash of the current
+        # build. On 2026-12-13 this printed confident names for a 2026-11-04 crash against a
+        # 2026-12-09 map, and one named caller could be shown never to call the named callee.
+        started = session_time(header)
+        stale = started is not None and started < map_built - 120
+        if stale and "--force" not in sys.argv:
+            print("  (names omitted: this crash is from %s, older than the map built %s,"
+                  " so they would be wrong; --force prints them anyway)"
+                  % (time.strftime("%Y-%m-%d %H:%M", time.localtime(started)),
+                     time.strftime("%Y-%m-%d %H:%M", time.localtime(map_built))))
         for line in s.split("\n")[1:]:
             line = line.rstrip("\r")
             if not line:
                 continue
             m = frame_re.search(line)
-            if m:
+            if m and (not stale or "--force" in sys.argv):
                 line += "    " + resolve(rvas, names, int(m.group(1), 16))
             print(line)
     return 0

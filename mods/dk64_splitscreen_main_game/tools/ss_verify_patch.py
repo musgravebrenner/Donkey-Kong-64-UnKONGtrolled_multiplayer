@@ -62,6 +62,45 @@ PATCHES = [
     ("mods/dk64_splitscreen_main_game/src/ss_padtrace.c",
      "func_global_asm_806EE700",
      "lib/dk64_decomp/src/global_asm/code_EFDC0.c", 981, 986),
+    # 2026-11-25 sound fixes (patches_ui.c): emitters from the nearest camera, room
+    # ambience for any player's chunk, banana-bunch sound in co-op.
+    ("patches/patches_ui.c",
+     "func_global_asm_80603340",
+     "lib/dk64_decomp/src/global_asm/code_6710.c", 485, 503),
+    ("patches/patches_ui.c",
+     "func_global_asm_80664044",
+     "lib/dk64_decomp/src/global_asm/code_68AA0.c", 67, 98),
+    ("patches/patches_ui.c",
+     "func_global_asm_806F58A0",
+     "lib/dk64_decomp/src/global_asm/code_F9450.c", 443, 488),
+    # 2026-11-27 Tag Barrel 6th (Krusha) slot name.
+    ("patches/patches_ui.c",
+     "func_global_asm_80683A80",
+     "lib/dk64_decomp/src/global_asm/code_80150.c", 1281, 1291),
+    # 2026-11-27 Gorilla Gone works for Krusha (Chunky's double).
+    ("patches/patches_ui.c",
+     "func_global_asm_806F1250",
+     "lib/dk64_decomp/src/global_asm/code_F56F0.c", 361, 372),
+    # 2026-11-28 ... and its end stops the song it started for him.
+    ("patches/patches_ui.c",
+     "func_global_asm_806F12FC",
+     "lib/dk64_decomp/src/global_asm/code_F56F0.c", 374, 381),
+    # 2026-11-28 visual audit: first-person overlays' tile viewport gets the TILED alignment.
+    ("patches/patches_ui.c",
+     "func_global_asm_806FEDB0",
+     "lib/dk64_decomp/src/global_asm/code_103AB0.c", 32, 48),
+    # 2026-11-28 player-2-4 audit: size-filtered walls test the colliding Kong, not player 1.
+    ("patches/patches_ui.c",
+     "func_global_asm_80672CBC",
+     "lib/dk64_decomp/src/global_asm/code_70FD0.c", 1789, 1840),
+    # 2026-12-08 co-op bosses: the boss door opens when ANY player is the boss Kong.
+    ("patches/patches_ui.c",
+     "func_global_asm_8064EB9C",
+     "lib/dk64_decomp/src/global_asm/propScripts.c", 3272, 3280),
+    # 2026-12-08 minigame relay: a failed attempt reloads the game for the next co-op player.
+    ("patches/patches_ui.c",
+     "func_global_asm_805FF898",
+     "lib/dk64_decomp/src/global_asm/code_3C10.c", 494, 506),
 ]
 
 

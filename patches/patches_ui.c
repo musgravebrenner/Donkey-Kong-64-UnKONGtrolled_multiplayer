@@ -78,6 +78,8 @@ Gfx *set_model_matrix_group(Gfx * dl, void *geo_list, u8 skip_rotation, u8 *push
 Gfx *pop_model_matrix_group(Gfx *dl);
 
 //@recomp: Drawing sprite gfx function
+int ss_adventure_splitscreen(void);              /* defined further down this file */
+void tick_actor_interpolation_lockdowns(void);   /* patches_matrix.c */
 RECOMP_PATCH Gfx * func_global_asm_80715E94(Struct80717D84* sprite, Gfx *dl, s16 arg2) {
     s32 i;
     u8 sp15B;
@@ -96,7 +98,19 @@ RECOMP_PATCH Gfx * func_global_asm_80715E94(Struct80717D84* sprite, Gfx *dl, s16
     if (sprite->unk38C & 0x50) {
         return dl;
     }
-    if ((((gPlayerPointer->control_state == 0x83) || (gPlayerPointer->control_state == 0x67)) && !(sprite->unk38C & 0x20)) || (((global_properties_bitfield & 0x100002) == 0x100002) && !(sprite->unk38C & 0x100))) {
+    /* @recomp: Splitscreen - hide world sprites for THIS viewport's player, not player 1
+     * (2026-11-28). This is a per-viewport draw, and the test read gPlayerPointer (always player 1):
+     * while player 1 was in control state 0x67 or 0x83 (code_EFDC0.c:1393/1401), sprites and
+     * particles vanished from players 2-4's screens too, and players 2-4 in those states hid
+     * nothing on their own (vis-shared-sprite-hide-gplayerpointer). cc_player_index is the
+     * viewport index during the loop. WORLD sprites only (unk36F == 0): a screen-space sprite
+     * (unk36F != 0) is drawn once after the loop, where cc_player_index is the LAST viewport, so it
+     * keeps gPlayerPointer as before (2026-11-28 fix review, overlays-sprite-hide-postloop-last-player).
+     * Single player and Kong Battle read gPlayerPointer as before. */
+    Actor *ss_vp = (ss_adventure_splitscreen() && (sprite->unk36F == 0) && (character_change_array != NULL) &&
+                    (character_change_array[cc_player_index].playerPointer != NULL))
+                       ? character_change_array[cc_player_index].playerPointer : gPlayerPointer;
+    if ((((ss_vp->control_state == 0x83) || (ss_vp->control_state == 0x67)) && !(sprite->unk38C & 0x20)) || (((global_properties_bitfield & 0x100002) == 0x100002) && !(sprite->unk38C & 0x100))) {
         return dl;
     }
     raw_alignment = sprite->unk36F;
@@ -3254,6 +3268,13 @@ RECOMP_PATCH void changeCollectableCount(s32 HUDItemIndex, u8 playerIndex, s16 a
                     amountBefore = sp48->coloured_bananas[levelIndex] + sp48->coloured_bananas_fed_to_tns[levelIndex];
                     if ((amountBefore >= 75) && ((amountBefore - amount) < 75)) {
                         // Award banana medal
+                        /* SS-INSTR BEGIN */
+                        /* Krusha (index 5) is Chunky's double in Adventure co-op: 807319D8 returns -1 for
+                         * kong >= 5 (code_135D30.c:595) and setFlag ignores it, so his medal went nowhere. */
+                        if (ss_adventure_splitscreen() && (current_character_index[playerIndex] == 5)) {
+                            setFlag(func_global_asm_807319D8(PERMFLAG_ITEM_MEDAL_JAPES_DK, levelIndex, 4), TRUE, FLAG_TYPE_PERMANENT);
+                        } else
+                        /* SS-INSTR END */
                         setFlag(func_global_asm_807319D8(PERMFLAG_ITEM_MEDAL_JAPES_DK, levelIndex, current_character_index[playerIndex]), TRUE, FLAG_TYPE_PERMANENT);
                         func_global_asm_80687C48();
                     }
@@ -3464,6 +3485,20 @@ Gfx *ss_barrel_backdrop(Gfx *dl, u8 p) {
     return dl;
 }
 
+/* @recomp: Splitscreen - the span anchoring above, for rectangles drawn outside this file
+ * (2026-11-28; first user: the per-player underwater tint in patches_main.c). Call begin right
+ * before a rectangle in tile coordinates x0..x1: it opens the scissor to the whole window and
+ * anchors the rectangle's edges to the widened tile's edges, so RT64 stretches it across the tile
+ * instead of mapping it into the 4:3 band. Call end right after. end also resets the viewport
+ * alignment to NONE, so use these only outside the viewport loop, or re-assert TILED after. */
+Gfx *ss_tile_span_begin(Gfx *dl, s16 x0, s16 x1) {
+    gEXSetScissor(dl++, G_SC_NON_INTERLACE, G_EX_ORIGIN_LEFT, G_EX_ORIGIN_RIGHT, 0, 0, 0, D_global_asm_80744494);
+    return ss_hud_anchor_span(dl, x0, x1);
+}
+Gfx *ss_tile_span_end(Gfx *dl) {
+    return ss_hud_anchor_end(dl);
+}
+
 static u8 ss_hud_alpha(s32 i) {
     /* 800246EC: a player with unk2EA set (respawning/fading) fades with its shadow. */
     CharacterChange *cc = &character_change_array[i];
@@ -3605,6 +3640,8 @@ static void ss_pause_close_all(const char *why) {
 static void ss_respawn_track(u8 new_map); /* co-op respawn points, defined below */
 
 /* Once per frame, from the game update. */
+static void ss_relay_frame(u8 new_map); /* minigame relay bookkeeping, further down */
+
 void ss_pause_update(void) {
     s32 i;
     OSContPad *pad;
@@ -3622,6 +3659,8 @@ void ss_pause_update(void) {
         ss_pause_map = current_map;
         new_map = TRUE;
     }
+    /* Before the single-player early-out below: the relay runs on single-player detours. */
+    ss_relay_frame(new_map);
     if (ss_adventure_splitscreen()) {
         ss_respawn_track(new_map);
     }
@@ -3788,8 +3827,11 @@ static Gfx *ss_pause_draw(Gfx *dl, s32 i) {
     /* The player's own Kong (character progress is the shared record 0 in Adventure co-op) and
      * level index as the HUD computes it (hud.c:151; Isles areas fold to 7). */
     u8 kong = current_character_index[i];
+    /* Krusha (index 5, 2026-11-27) is Chunky's double: his page shows Chunky's record, medal and
+     * blueprint under his own name. */
+    u8 pk = (kong == 5) ? 4 : kong;
     u8 lvl = getLevelIndex(D_global_asm_8076A0AB, TRUE);
-    CharacterProgress *cp = &D_global_asm_807FC950[0].character_progress[(kong < 5) ? kong : 0];
+    CharacterProgress *cp = &D_global_asm_807FC950[0].character_progress[(pk < 5) ? pk : 0];
     PlayerProgress *pp = &D_global_asm_807FC950[i];
     const char *lname = (lvl < 8) ? levels[lvl] : "LEVEL";
 
@@ -3848,7 +3890,7 @@ static Gfx *ss_pause_draw(Gfx *dl, s32 i) {
             break;
         case SS_PAGE_KONG:
             /* The single-player pause's first view (func_global_asm_806AA304 case 0/1). */
-            dl = ss_pause_text(dl, x0, tx, y, (kong < 5) ? kongs[kong] : "KONG", TRUE); y += lh;
+            dl = ss_pause_text(dl, x0, tx, y, (kong == 5) ? "KRUSHA" : ((kong < 5) ? kongs[kong] : "KONG"), TRUE); y += lh;
             if (ss_pause[i].sub == 0) {
                 ss_pause_line(line, "BANANAS", (lvl < 8) ? (cp->coloured_bananas[lvl] + cp->coloured_bananas_fed_to_tns[lvl]) : 0);
                 dl = ss_pause_text(dl, x0, tx, y, line, FALSE); y += lh;
@@ -3856,9 +3898,9 @@ static Gfx *ss_pause_draw(Gfx *dl, s32 i) {
                 dl = ss_pause_text(dl, x0, tx, y, line, FALSE); y += lh;
                 ss_pause_line(line, "COINS", cp->coins);
                 dl = ss_pause_text(dl, x0, tx, y, line, FALSE); y += lh;
-                ss_pause_cat(line, "MEDAL", ((lvl < 8) && (kong < 5) && isFlagSet(func_global_asm_807319D8(PERMFLAG_ITEM_MEDAL_JAPES_DK, lvl, kong), FLAG_TYPE_PERMANENT)) ? "YES" : "NO");
+                ss_pause_cat(line, "MEDAL", ((lvl < 8) && (pk < 5) && isFlagSet(func_global_asm_807319D8(PERMFLAG_ITEM_MEDAL_JAPES_DK, lvl, pk), FLAG_TYPE_PERMANENT)) ? "YES" : "NO");
                 dl = ss_pause_text(dl, x0, tx, y, line, FALSE); y += lh;
-                ss_pause_cat(line, "BLUEPRINT", ((lvl < 8) && (kong < 5) && isFlagSet(func_global_asm_807319D8(PERMFLAG_ITEM_BLUEPRINT_JAPES_DK, lvl, kong), FLAG_TYPE_PERMANENT)) ? "YES" : "NO");
+                ss_pause_cat(line, "BLUEPRINT", ((lvl < 8) && (pk < 5) && isFlagSet(func_global_asm_807319D8(PERMFLAG_ITEM_BLUEPRINT_JAPES_DK, lvl, pk), FLAG_TYPE_PERMANENT)) ? "YES" : "NO");
                 dl = ss_pause_text(dl, x0, tx, y, line, FALSE);
             } else {
                 ss_pause_line(line, "AMMO", pp->homingAmmo ? pp->homingAmmo : pp->standardAmmo);
@@ -3887,7 +3929,7 @@ static Gfx *ss_pause_draw(Gfx *dl, s32 i) {
                     v = (lvl < 14) ? kp->golden_bananas[lvl] : 0;
                 }
                 ss_pause_line(line, kongs[k], v);
-                dl = ss_pause_text(dl, x0, tx, y, line, k == kong);
+                dl = ss_pause_text(dl, x0, tx, y, line, k == pk);
                 y += lh;
             }
             break;
@@ -4112,7 +4154,9 @@ static void ss_coop_respawn(Actor *pl, s32 idx) {
  * painted black by ss_adventure_hud. When the last player still in dies, the vanilla exit runs.
  * Cleared on every map change (ss_pause_update). */
 extern u32 D_global_asm_807FBB64;
-extern void func_global_asm_805FF800(Maps *map, s32 *exit);
+/* s32: TRUE when a way back was found (code_3C10.c:476). Declared void here until 2026-12-08,
+ * which was harmless while every caller ignored the result; the 805FF898 patch tests it. */
+extern s32 func_global_asm_805FF800(Maps *map, s32 *exit);
 /* ss_out (knocked-out players) is declared with the respawn state above. */
 
 static u8 ss_others_in(s32 idx) {
@@ -4155,19 +4199,29 @@ s32 ss_arena_p1_fall_is_knockout(void) {
     return ss_adventure_splitscreen() && !ss_out[0] && ss_others_in(0);
 }
 
+/* Knock player idx out of the current minigame / boss fight while others are still in: respawn
+ * them (state reset, full melons) where they came in, freeze them with the per-player input kill
+ * switch, and let ss_adventure_hud black their tile. Shared by every knock-out cause - a death
+ * (ss_coop_death, ss_coop_boss_knockout) and a minigame's own failure tests
+ * (ss_minigame_coop_tick) - so they all look the same in the log: ev=knockout why=<cause>. */
+static void ss_knock_out(Actor *pl, s32 idx, const char *why) {
+    u8 was_out = ss_out[idx];
+
+    ss_out[idx] = 1;
+    ss_respawn_barrel[idx].valid = 0; /* back to where they came in */
+    ss_coop_respawn(pl, idx);
+    pl->PaaD->unk1F4 |= SS_PAUSE_FREEZE_BIT;
+    if (!was_out) {
+        recomp_printf("[SS] t=0 m=%d np=%d p=%d ev=knockout why=%s left_in=%d\n",
+            (int)current_map, (int)cc_number_of_players, (int)idx, why, (int)ss_others_in(-1));
+    }
+}
+
 /* Every Adventure-splitscreen death ends here (patched 80712830 and 80026D40). */
 static void ss_coop_death(Actor *pl, s32 idx) {
     if ((D_global_asm_807FBB64 & 0x400) && (idx >= 0) && (idx < 4)) {
         if (ss_others_in(idx)) {
-            u8 was_out = ss_out[idx];
-            ss_out[idx] = 1;
-            ss_respawn_barrel[idx].valid = 0; /* minigame: back to where they came in */
-            ss_coop_respawn(pl, idx);
-            pl->PaaD->unk1F4 |= SS_PAUSE_FREEZE_BIT;
-            if (!was_out) {
-                recomp_printf("[SS] t=0 m=%d np=%d p=%d ev=knockout left_in=%d\n",
-                    (int)current_map, (int)cc_number_of_players, (int)idx, (int)ss_others_in(-1));
-            }
+            ss_knock_out(pl, idx, "death");
             return;
         } else {
             Maps map;
@@ -4183,9 +4237,361 @@ static void ss_coop_death(Actor *pl, s32 idx) {
     ss_coop_respawn(pl, idx);
 }
 
+/* --- Co-op boss fights (2026-12-08) ---------------------------------------------------------
+ *
+ * User's spec (play-test 2026-11-28): one shared, multiplayer fight; a player who dies "sees a
+ * black screen until all active players are out (the attempt fails) or one wins"; only the
+ * entering player has to be the boss's Kong. The mod (splitscreen_main.c, map_is_coop_boss) makes
+ * the seven level-boss maps multiplayer, every player as the boss Kong.
+ *
+ * Boss maps carry D_global_asm_807FBB64 & 1, and vanilla death there leaves for Troff 'n' Scoff
+ * (or the mill for the spider, or the Isles for K. Rool) - func_global_asm_80712830's first
+ * branch. That branch runs before the 0x400 (minigame) one, so the minigame knock-out never saw a
+ * boss. TRUE here means "knocked out, the fight goes on"; FALSE means "run the vanilla exit" -
+ * which is also the last player out, so a lost fight ends exactly as in single player.
+ *
+ * Only deaths. A fall out of the map's bounds takes the separate func_multiplayer_80026D40 path
+ * (code_CEAE0.c:581-603), which in single player is a void-out respawn rather than a lost fight,
+ * and stays a respawn here (ss_coop_death). */
+static s32 ss_coop_boss_knockout(Actor *pl, s32 idx) {
+    if (!ss_adventure_splitscreen() || (idx < 0) || (idx >= 4) || !ss_others_in(idx)) {
+        return FALSE;
+    }
+    ss_knock_out(pl, idx, "boss");
+    return TRUE;
+}
+
+/* --- Bonus minigames for every player (2026-12-08) ------------------------------------------
+ *
+ * User's spec (2026-11-01): "any minigame one player starts ... should start for ALL active
+ * players"; the best result counts, ties to the starter; an attempt fails only when everyone is
+ * out. Two tiers, because one map holds one game world:
+ *
+ *   SIMULTANEOUS - the free-roam games (Mad Maze Maul, Stealthy Snoop, Stash Snatch, Splish-Splash
+ *     Salvage, Speedy Swing Sortie) are splitscreen-eligible maps (mod whitelist), everyone in at
+ *     once as their own Kong. Their goal counters are already team totals: kills are the global
+ *     enemies_killed and the coin counter is HUD item 0xB, which every player's HUD points at the
+ *     single global D_global_asm_80750AC4 (hud.c:248-251). Reaching an exit is a trigger, and
+ *     triggers fire for ANY player (func_global_asm_8072EA90 ORs over players). What only ever
+ *     looked at player 1 was the controller's failure tests - see ss_minigame_coop_tick.
+ *
+ *   RELAY - games built around one player (crosshair games, the slot machine, Kremling Kosh,
+ *     Beaver Bother, Minecart Mayhem...) stay single-player detours, but a failed attempt reloads
+ *     the game for the next co-op player instead of leaving; anyone's win ends it. See
+ *     ss_relay_*. */
+
+/* The generic bonus-minigame controller func_bonus_80024158 (bonus/code_0.c:89-404) fails the
+ * game on PLAYER 1 only (code_0.c:356-370, all gPlayerPointer): falling below y=0 (types 0, 1, 2,
+ * 0x10), being caught (control state 0x73, set per player by func_global_asm_806EFDFC), and
+ * crashing in type 3 (0x31). Players 2-4 could fall forever or be caught without consequence, and
+ * player 1's fall ended it for everyone.
+ *
+ * Called from a us.toml hook at 0x80024B20, the controller's `case 0` (still running), inside its
+ * own tick so gCurrentActorPointer is the controller, with a0 = its type (sp6F, 0x6F($sp)). Each
+ * player still in is tested with vanilla's own conditions, in vanilla's order:
+ *   - others still in  -> knocked out (ss_knock_out; the respawn also resets the state and height
+ *                         the vanilla test reads, so player 1 being knocked out never trips it);
+ *   - the last one in, player 1 -> nothing: vanilla's own test fails the game, exactly as alone;
+ *   - the last one in, players 2-4 -> fail it here, with the same message vanilla would use. arg0
+ *     is 0 rather than vanilla's 1: 1 swings a failure camera onto gPlayerPointer, who by now is
+ *     player 1 waiting out a knock-out at the start.
+ * Type 4 (Beaver Bother's hole, with its own sound and cutscene) is not reproduced: that game is a
+ * relay game, never simultaneous. */
+void ss_minigame_coop_tick(s32 type) {
+    s32 i;
+
+    if (!ss_adventure_splitscreen() || !(D_global_asm_807FBB64 & 0x400)) {
+        return;
+    }
+    for (i = 0; (i < cc_number_of_players) && (i < 4); i++) {
+        Actor *pl = character_change_array[i].playerPointer;
+        u8 text = 0;
+        const char *why = "";
+
+        if (!character_change_array[i].does_player_exist || ss_out[i] || (pl == NULL)) {
+            continue;
+        }
+        if (((type == 0) || (type == 1) || (type == 2) || (type == 0x10)) && (pl->y_position < 0.0f)) {
+            text = 1;
+            why = "fell";
+        } else if (pl->control_state == 0x73) {
+            text = (type == 1) ? 0x13 : 1;
+            why = "caught";
+        } else if ((type == 3) && (pl->control_state == 0x31)) {
+            text = 0x14;
+            why = "crashed";
+        }
+        if (text == 0) {
+            continue;
+        }
+        if (ss_others_in(i)) {
+            ss_knock_out(pl, i, why);
+        } else if (i != 0) {
+            recomp_printf("[SS] t=0 m=%d np=%d p=%d ev=knockout why=%s last=1\n",
+                (int)current_map, (int)cc_number_of_players, (int)i, why);
+            func_bonus_800265C0(0, text);
+            return;
+        }
+    }
+}
+
+/* The relay. A minigame that holds one player stays a single-player detour; when that attempt
+ * FAILS, the same game is reloaded for the next co-op player who has not had a go, until someone
+ * wins or everyone has tried. The starter goes first, so they keep the tie. Input in a detour is
+ * the host's single-player merge (every controller drives player 0), so whoever is up simply uses
+ * their own pad.
+ *
+ * Outcome: every bonus-overlay game ends through func_bonus_800264E0 (win) or 800265C0 (fail) -
+ * the generic controller, the slot machine and Kremling Kosh, and this file's own patches of the
+ * latter two - and us.toml hooks at their entries note which (ss_mg_note_result). The player's
+ * win/fail state later leaves through func_global_asm_805FF898 (code_3C10.c:494), patched below
+ * to reload instead on a failure. A death on a minigame map leaves through
+ * func_global_asm_80712830's 0x400 branch instead, also patched.
+ *
+ * Reloading is safe for the way back: the bonus return record lives in D_global_asm_8076A160
+ * with its return map in unk12, and the map load frees only records whose return map is the map
+ * being loaded (func_global_asm_805FFEF8(current_map), code_450.c:1127) - the level's, never the
+ * minigame's. Every attempt plays as the starter's Kong (see ss_relay_retry); the mod's
+ * player-count decision leaves current_character_index[0] alone on a reload, because only a co-op
+ * map captures an entering Kong. Positions and Kongs for the way back stay with the mod (saved when
+ * the first attempt was entered). */
+extern s32 current_exit;
+static u8 ss_mg_result;         /* this attempt: 0 still going, 1 won, 2 failed */
+static u8 ss_session_np;        /* co-op players on the last co-op frame; 0 = not a co-op session */
+static u8 ss_session_kong[4];
+static u8 ss_relay_on;
+static Maps ss_relay_map;
+static u8 ss_relay_np;
+static u8 ss_relay_kong[4];
+static u8 ss_relay_tried;       /* bit per player */
+
+static u8 ss_map_is_relay_minigame(Maps map) {
+    switch (map) {
+        case MAP_KREMLING_KOSH_VERY_EASY:
+        case MAP_KREMLING_KOSH_EASY:
+        case MAP_KREMLING_KOSH_NORMAL:
+        case MAP_KREMLING_KOSH_HARD:
+        case MAP_TEETERING_TURTLE_TROUBLE_VERY_EASY:
+        case MAP_TEETERING_TURTLE_TROUBLE_EASY:
+        case MAP_TEETERING_TURTLE_TROUBLE_NORMAL:
+        case MAP_TEETERING_TURTLE_TROUBLE_HARD:
+        case MAP_BATTY_BARREL_BANDIT_EASY:
+        case MAP_BATTY_BARREL_BANDIT_EASY_2:
+        case MAP_BATTY_BARREL_BANDIT_NORMAL:
+        case MAP_BATTY_BARREL_BANDIT_HARD:
+        case MAP_BUSY_BARREL_BARRAGE_EASY:
+        case MAP_BUSY_BARREL_BARRAGE_NORMAL:
+        case MAP_BUSY_BARREL_BARRAGE_HARD:
+        case MAP_BIG_BUG_BASH_VERY_EASY:
+        case MAP_BIG_BUG_BASH_EASY:
+        case MAP_BIG_BUG_BASH_NORMAL:
+        case MAP_BIG_BUG_BASH_HARD:
+        case MAP_SEARCHLIGHT_SEEK_VERY_EASY:
+        case MAP_SEARCHLIGHT_SEEK_EASY:
+        case MAP_SEARCHLIGHT_SEEK_NORMAL:
+        case MAP_SEARCHLIGHT_SEEK_HARD:
+        case MAP_KRAZY_KONG_KLAMOUR_EASY:
+        case MAP_KRAZY_KONG_KLAMOUR_NORMAL:
+        case MAP_KRAZY_KONG_KLAMOUR_HARD:
+        case MAP_KRAZY_KONG_KLAMOUR_INSANE:
+        case MAP_PERIL_PATH_PANIC_VERY_EASY:
+        case MAP_PERIL_PATH_PANIC_EASY:
+        case MAP_PERIL_PATH_PANIC_NORMAL:
+        case MAP_PERIL_PATH_PANIC_HARD:
+        case MAP_BEAVER_BOTHER_EASY:
+        case MAP_BEAVER_BOTHER_NORMAL:
+        case MAP_BEAVER_BOTHER_HARD:
+        case MAP_MINECART_MAYHEM_EASY:
+        case MAP_MINECART_MAYHEM_NORMAL:
+        case MAP_MINECART_MAYHEM_HARD:
+            return TRUE;
+        default:
+            return FALSE;
+    }
+}
+
+/* From the us.toml hooks at the entries of func_bonus_800264E0 (a0 = 1) and 800265C0 (a0 = 2). */
+void ss_mg_note_result(s32 result) {
+    ss_mg_result = (u8)result;
+}
+
+/* Krusha (2026-11-27) only exists in co-op: on a single-player detour he plays as Chunky, whose
+ * record and content are his (the mod's own detour rule). */
+static u8 ss_relay_detour_kong(u8 kong) {
+    return (kong == 5) ? 4 : kong;
+}
+
+/* Once per frame, from ss_pause_update. */
+static void ss_relay_frame(u8 new_map) {
+    s32 i;
+
+    if (new_map) {
+        ss_mg_result = 0;
+    }
+    if (ss_adventure_splitscreen()) {
+        /* The co-op session as it stands; a transform (6/7) keeps the Kong recorded before it. */
+        ss_session_np = (cc_number_of_players > 4) ? 4 : cc_number_of_players;
+        for (i = 0; i < ss_session_np; i++) {
+            if (current_character_index[i] <= 5) {
+                ss_session_kong[i] = current_character_index[i];
+            }
+        }
+        ss_relay_on = FALSE;
+        return;
+    }
+    /* Mid-load (func_global_asm_806C7C10 NULLs the array before it reallocates it, with the
+     * player count possibly still the old map's): decide nothing, or the session that has to start
+     * the relay could be cleared before the minigame's first frame. */
+    if (character_change_array == NULL) {
+        return;
+    }
+    if ((cc_number_of_players == 1) && gameIsInAdventureMode() && ss_map_is_relay_minigame(current_map)) {
+        if (!ss_relay_on && (ss_session_np >= 2)) {
+            s32 starter = 0;
+            ss_relay_on = TRUE;
+            ss_relay_map = current_map;
+            ss_relay_np = ss_session_np;
+            for (i = 0; i < ss_relay_np; i++) {
+                ss_relay_kong[i] = ss_session_kong[i];
+            }
+            /* The mod spawned the detour as the Kong who walked in. */
+            for (i = ss_relay_np - 1; i >= 0; i--) {
+                if (ss_relay_detour_kong(ss_relay_kong[i]) == current_character_index[0]) {
+                    starter = i;
+                }
+            }
+            ss_relay_tried = 1 << starter;
+            recomp_printf("[SS] t=0 m=%d np=%d p=%d ev=relay start players=%d kong=%d\n",
+                (int)current_map, (int)cc_number_of_players, (int)starter, (int)ss_relay_np,
+                (int)current_character_index[0]);
+        }
+        /* Consumed: only a co-op map can start a relay. */
+        ss_session_np = 0;
+        return;
+    }
+    ss_session_np = 0;
+    ss_relay_on = FALSE;
+}
+
+/* A failed attempt: reload the game for the next player who has not tried. TRUE if it did. */
+static s32 ss_relay_retry(const char *why) {
+    s32 i;
+    u8 kong;
+
+    if (!ss_relay_on || (current_map != ss_relay_map) || (cc_number_of_players != 1)) {
+        return FALSE;
+    }
+    for (i = 0; i < ss_relay_np; i++) {
+        if (!(ss_relay_tried & (1 << i))) {
+            break;
+        }
+    }
+    if (i >= ss_relay_np) {
+        recomp_printf("[SS] t=0 m=%d np=%d p=* ev=relay done result=fail why=%s tried=%X\n",
+            (int)current_map, (int)cc_number_of_players, why, (unsigned)ss_relay_tried);
+        ss_relay_on = FALSE;
+        return FALSE;
+    }
+    ss_relay_tried |= 1 << i;
+    /* Same Kong, next player's turn on the (merged) controls. Not their own Kong: a minigame's
+     * or race's reward golden banana is tagged to one Kong (race research 2026-12-08:
+     * code_135D30.c:43, 56, 103), so a different Kong could win a banana it cannot collect - and
+     * a race waits for that flag before it exits. It also matches the boss rule (everyone as the
+     * required Kong) and leaves current_character_index[0] alone mid-fade. */
+    kong = current_character_index[0];
+    ss_mg_result = 0;
+    recomp_printf("[SS] t=0 m=%d np=%d p=%d ev=relay next kong=%d why=%s\n",
+        (int)current_map, (int)cc_number_of_players, (int)i, (int)kong, why);
+    func_global_asm_805FF378(current_map, current_exit);
+    return TRUE;
+}
+
+/* At func_global_asm_805FF898: TRUE when a failed attempt was turned into a retry. */
+static s32 ss_relay_on_exit(void) {
+    if (!ss_relay_on || (current_map != ss_relay_map)) {
+        return FALSE;
+    }
+    if (ss_mg_result == 2) {
+        return ss_relay_retry("fail");
+    }
+    recomp_printf("[SS] t=0 m=%d np=%d p=* ev=relay done result=%s tried=%X\n",
+        (int)current_map, (int)cc_number_of_players, (ss_mg_result == 1) ? "win" : "quit",
+        (unsigned)ss_relay_tried);
+    ss_relay_on = FALSE;
+    return FALSE;
+}
+
+/* The minigame exit (code_3C10.c:494-506, matched, 0x60 bytes); verbatim apart from the relay. */
+extern void func_global_asm_805FFEF8(Maps map);
+extern int gameIsInSnidesBonusGameMode(void);
+
+RECOMP_PATCH void func_global_asm_805FF898(void) {
+    Maps map;
+    s32 exit;
+
+    /* SS-INSTR BEGIN */
+    if (ss_relay_on_exit()) {
+        return;
+    }
+    /* SS-INSTR END */
+    if (func_global_asm_805FF800(&map, &exit)) {
+        func_global_asm_805FFEF8(current_map);
+        func_global_asm_805FF378(map, exit);
+        return;
+    }
+    if (gameIsInSnidesBonusGameMode()) {
+        func_global_asm_805FF378(MAP_SNIDES_HQ, 0);
+    }
+}
+
+/* The boss door's Kong check, prop-script condition 0x06 (propScripts.c:3272-3280, matched,
+ * 0x68 bytes = 26 instructions). Vanilla compares the level's boss Kong with
+ * current_character_index[0] - player 1 - so in co-op the door stayed shut unless PLAYER 1 was the
+ * boss Kong, whoever stood at it (user, 2026-11-28: "both players must be the correct Kong and
+ * enter together", reported as a bug; ARCHITECTURE.md "Still open" item 2).
+ *
+ * In Adventure splitscreen it is TRUE when ANY player is the boss Kong. Not "the player at the
+ * door": the condition carries no acting player (as for condition 0x19), and when the script
+ * evaluates it is not known - nearest-to-the-prop would be a guess at load time, when everyone is
+ * stacked on one arrival point. "Any" cannot keep the door shut on the right Kong. Whoever then
+ * walks in, everyone spawns as the boss Kong (the mod reads the same table at the transition), so
+ * a wrong Kong slipping through cannot put the wrong Kong in the fight. Krusha counts as Chunky,
+ * whose boss content is his (§7). */
+extern u8 D_global_asm_807446F0[];
+
+RECOMP_PATCH u8 func_global_asm_8064EB9C(s32 arg0, s32 arg1, s32 arg2, s32 arg3) {
+    s32 levelIndex = getLevelIndex(D_global_asm_8076A0AB, FALSE);
+    s32 temp;
+    if (levelIndex >= 8) {
+        levelIndex = 0;
+    }
+    temp = D_global_asm_807446F0[levelIndex];
+    /* SS-INSTR BEGIN */
+    if (ss_adventure_splitscreen()) {
+        s32 i;
+        for (i = 0; i < cc_number_of_players && i < 4; i++) {
+            s32 kong;
+            if (!character_change_array[i].does_player_exist) {
+                continue;
+            }
+            kong = current_character_index[i];
+            if (kong == 5) { /* Krusha */
+                kong = 4;
+            }
+            if (kong == temp) {
+                return TRUE;
+            }
+        }
+        return FALSE;
+    }
+    /* SS-INSTR END */
+    return temp == current_character_index[0];
+}
+
 /* End of the death sequence (code_114270.c:495-533, matched); verbatim apart from routing an
- * Adventure-splitscreen death on a minigame map through ss_coop_death. Its multiplayer branch
- * already goes to the patched func_multiplayer_80026D40 below. */
+ * Adventure-splitscreen death on a minigame map through ss_coop_death, and a boss death through
+ * ss_coop_boss_knockout. Its multiplayer branch already goes to the patched
+ * func_multiplayer_80026D40 below. */
 extern void func_global_asm_805FF1B0(s32 exit);
 extern u32 D_global_asm_807FBB68;
 void func_multiplayer_80026D40(Actor *arg0, s32 playerIndex); /* patched below */
@@ -4199,6 +4605,13 @@ RECOMP_PATCH void func_global_asm_80712830(Actor *arg0, s32 exit) {
 
     func_global_asm_80709464(exit);
     if (D_global_asm_807FBB64 & 1) {
+        /* SS-INSTR BEGIN */
+        /* @recomp: Splitscreen - a boss death knocks that player out while anyone is still
+         * fighting (2026-12-08); the last one out takes the vanilla exit below. */
+        if (ss_coop_boss_knockout(arg0, exit)) {
+            return;
+        }
+        /* SS-INSTR END */
         arg0->control_state_progress++;
         if (D_global_asm_807FBB68 & 2) {
             // K. Rool: Reset Tiny Phase Progress Flags and Round Counter
@@ -4224,6 +4637,12 @@ RECOMP_PATCH void func_global_asm_80712830(Actor *arg0, s32 exit) {
             return;
         }
         arg0->control_state_progress++;
+        /* SS-INSTR BEGIN */
+        /* @recomp: Splitscreen - a death in a relay minigame is a failed attempt (2026-12-08). */
+        if (ss_relay_retry("death")) {
+            return;
+        }
+        /* SS-INSTR END */
         func_global_asm_805FF800(&sp20, &sp1C);
         func_global_asm_805FF378(sp20, sp1C);
         return;
@@ -4742,6 +5161,44 @@ static void ss_fs_update(void) {
  * from the real screen size at frame start, so geometry is 1:1). Both use a CENTER origin, which
  * RT64 keeps 4:3 and positions as O + (x + shift - O) / s; shift = O + s * (tile centre - O) -
  * box width / 2 puts the box's centre on the centre of the tile's widened area. */
+/* @recomp: Splitscreen - the Tag Barrel's 6th (Krusha) slot needs a name (2026-11-27).
+ * func_global_asm_80683A80 is the overlay's (80683AD8, calls at 0x80683CF0/0x80683EEC with unk6
+ * and unk7) name lookup: getTextString(2, D_global_asm_8074E85C[slot], 1) for a selectable slot.
+ * D_8074E85C has five entries (0..4); [5] would read the next table. Text file 2 has no known
+ * Krusha entry, so slot 5 returns a static string instead - no file load, no table read.
+ * Slot 5 exists only in Adventure co-op barrels (us.toml, TB6), so no extra gate is needed.
+ * Body verbatim from code_80150.c:1281-1291 (matched). */
+typedef struct {
+    Actor *unk8;
+} Struct80683A80_arg0;
+
+extern s32 D_global_asm_8074E85C[];
+static char ss_tb_krusha_name[] = "KRUSHA";
+
+/* The vanilla body below assigns getTextString's u8 * result to an s32 (code_80150.c:1281-1291,
+ * matched with the original compiler). The patch build treats pointer-to-int assignment as an
+ * error, and the verifier requires the vanilla statement unchanged, so the cast is supplied by
+ * this macro for this one function only. The name inside the expansion is not re-expanded, so it
+ * still calls the real function. #undef'd right after. */
+#define getTextString(a, b, c) ((s32)getTextString((a), (b), (c)))
+RECOMP_PATCH s32 func_global_asm_80683A80(Struct80683A80_arg0 *arg0, s32 arg1) {
+    s32 new_var;
+    s32 var_a2;
+
+    new_var = arg0[arg1 + 2].unk8->unk58;
+    var_a2 = 0;
+    if ((new_var ^ 0x13C) == 0) {
+        /* SS-INSTR BEGIN */
+        if (arg1 == 5) {
+            return (s32)ss_tb_krusha_name;
+        }
+        /* SS-INSTR END */
+        var_a2 = getTextString(2, D_global_asm_8074E85C[arg1], 1);
+    }
+    return var_a2;
+}
+#undef getTextString
+
 extern Gfx *func_global_asm_80683AD8(Gfx *dl, Actor *arg1);
 static Vp ss_barrel_vp[2];
 
@@ -4919,6 +5376,10 @@ RECOMP_PATCH void func_global_asm_805FD088(Struct805FD088 *arg0, Gfx **arg1, Gfx
                 D_global_asm_80750AB4 = 1;
             }
             dl = func_global_asm_8062BF24(dl, arg0);
+            /* @recomp: Splitscreen - count actor interpolation lockdowns once per frame
+             * (patches_matrix.c). Before AB4 is restored, so the tick sees the same mode the
+             * loop's draws saw: with one full-screen view the draws already counted. */
+            tick_actor_interpolation_lockdowns();
             D_global_asm_80750AB4 = ss_ab4;
         }
         /* @recomp: Splitscreen - end the tiled-viewport alignment func_global_asm_8062C29C set
@@ -5349,13 +5810,19 @@ RECOMP_PATCH Gfx *func_global_asm_8068E7B4(Gfx *dl, f32 arg1, f32 arg2, s32 seco
  * So in Adventure splitscreen: record 0, and the Kong of the player standing on this pad
  * (arg1 is the prop id, the same identity test condition 0x0D uses: unk10C == prop, lock byte
  * engaged; the lock byte alone breaks ties - see the pad-warp notes in us.toml). If nobody
- * matches, the first player's Kong. Body otherwise verbatim (propScripts.c:3459-3462, matched). */
+ * matches, the first player's Kong. Body otherwise verbatim (propScripts.c:3459-3462, matched).
+ *
+ * 2026-12-18: with several Kongs locked on the pad, the first one HOLDING bananas is asked about,
+ * so a Kong with none standing beside one with some does not block the feed. Scoff's own choice
+ * of feeder (ss_scoff_feeder, recomp_api.cpp) applies the same rule, so the Kong this test passes
+ * for is the Kong that pays. */
 extern u8 current_character_index[];
 RECOMP_PATCH u8 func_global_asm_8064F358(s32 arg0, s32 arg1, s32 arg2, s32 arg3) {
     PlayerProgress *temp = &D_global_asm_807FC950[cc_player_index];
     /* SS-INSTR BEGIN */
     if (ss_adventure_splitscreen()) {
-        s32 i, k = -1, weak = -1;
+        s32 i, k = -1, weak = -1, locked = -1;
+        u8 lvl = getLevelIndex(D_global_asm_8076A0AB, 0);
 
         for (i = 0; i < cc_number_of_players; i++) {
             Actor *pl = character_change_array[i].playerPointer;
@@ -5363,22 +5830,30 @@ RECOMP_PATCH u8 func_global_asm_8064F358(s32 arg0, s32 arg1, s32 arg2, s32 arg3)
                 continue;
             }
             if (pl->locked_to_pad != 0) {
-                k = i;
-                break;
+                u8 kk = (current_character_index[i] == 5) ? 4 : current_character_index[i];
+                if (locked < 0) {
+                    locked = i;
+                }
+                if (D_global_asm_807FC950[0].character_progress[kk].coloured_bananas[lvl] > 0) {
+                    k = i;
+                    break;
+                }
+                continue;
             }
             if (weak < 0) {
                 weak = i;
             }
         }
         if (k < 0) {
-            k = (weak >= 0) ? weak : 0;
+            k = (locked >= 0) ? locked : (weak >= 0) ? weak : 0;
         }
         {
             /* Probe (2026-11-01): user reports the pad still only works for player 1. Log who was
              * asked about and what their Kong holds, on change, so "player 2's Kong has no
              * bananas of its own" is told apart from "the wrong player/Kong is checked". */
             static s32 ss_last = -1;
-            u8 kong = current_character_index[k];
+            /* Krusha (5) feeds Chunky's bananas: he is Chunky's double (2026-11-27). */
+            u8 kong = (current_character_index[k] == 5) ? 4 : current_character_index[k];
             s32 n = D_global_asm_807FC950[0].character_progress[kong].coloured_bananas[getLevelIndex(D_global_asm_8076A0AB, 0)];
             s32 key = (k << 16) | (kong << 12) | (n & 0xFFF) | ((arg1 & 0xFF) << 20);
             if (key != ss_last) {
@@ -5392,4 +5867,470 @@ RECOMP_PATCH u8 func_global_asm_8064F358(s32 arg0, s32 arg1, s32 arg2, s32 arg3)
     }
     /* SS-INSTR END */
     return temp->character_progress[current_character_index[cc_player_index]].coloured_bananas[getLevelIndex(D_global_asm_8076A0AB, 0)] > 0;
+}
+
+/* =============================================================================================
+ * Sound in Adventure splitscreen: looping emitters, room ambience, banana bunches (2026-11-25)
+ * =============================================================================================
+ *
+ * Found by the 2026-11-24 sound/controls sweep and checked against RecompiledFuncs. In co-op
+ * DK64 uses three listener models, and they disagree with each other:
+ *   - one-shots (playSoundAtPosition) take volume and pan from the NEAREST player's camera
+ *     (loop over cc_number_of_players at 0x8060871C-0x8060880C; vanilla multiplayer design);
+ *   - Kong voices (func_global_asm_80609B80) use the player's own camera;
+ *   - looping and attached emitters (machinery, waterfalls, enemy hums, room ambience) go through
+ *     func_global_asm_80603340 -> 80602E6C, which reads character_change_array[0] only.
+ * So next to player 2, an enemy's hits and footsteps were audible but its hum was not, and every
+ * loop panned as player 1 turned. The patches below make the emitters follow the nearest camera,
+ * like the one-shots. Music, music zones and the global echo level deliberately stay with
+ * player 1 (decision 2026-11-25: one shared music bus, player 1 leads).
+ *
+ * All three bodies are verified against the decomp by tools/ss_verify_patch.py. */
+
+void func_global_asm_806357F8(s32 arg0, f32 *x, f32 *y, f32 *z, f32 *xRot, f32 *yRot, f32 *zRot, f32 *scale, f32 *arg8, u8 arg9);
+void func_global_asm_806F50C8(s16 arg0, s16 arg1, s16 arg2, u8 arg3, u8 arg4, u8 arg5);
+s16 func_global_asm_80632630(s32 arg0, f32 x, f32 y, f32 z, f32 arg4, u8 arg5);
+void func_global_asm_806F54E0(u8, s32, u8);
+void func_global_asm_806F79E0(s16, u8);
+f32 func_global_asm_80602E6C(f32 arg0, f32 arg1, f32 arg2, u8 arg3, u8 arg4, f32 arg5);
+
+extern f32 D_global_asm_80770DDC;
+extern f32 D_global_asm_80770DE0;
+extern f32 D_global_asm_80770DE8;
+extern f32 D_global_asm_80770DEC;
+extern f32 D_global_asm_80770DF0;
+extern f32 D_global_asm_80770DF4;
+
+/* The in-use player camera nearest (x, y, z): the same choice playSoundAtPosition makes for
+ * one-shots (skips records whose byte 0, does_player_exist, is 0). Outside Adventure
+ * splitscreen this is character_change_array itself, i.e. vanilla. */
+static CharacterChange *ss_nearest_listener(f32 x, f32 y, f32 z) {
+    CharacterChange *best = NULL;
+    f32 best_d = 0.0f;
+    s32 i;
+
+    if (!ss_adventure_splitscreen()) {
+        return character_change_array;
+    }
+    for (i = 0; (i < cc_number_of_players) && (i < 4); i++) {
+        CharacterChange *cc = &character_change_array[i];
+        f32 dx, dy, dz, d;
+        if (!cc->does_player_exist) {
+            continue;
+        }
+        dx = cc->look_at_eye_x - x;
+        dy = cc->look_at_eye_y - y;
+        dz = cc->look_at_eye_z - z;
+        d = (dx * dx) + (dy * dy) + (dz * dz);
+        if ((best == NULL) || (d < best_d)) {
+            best = cc;
+            best_d = d;
+        }
+    }
+    return (best != NULL) ? best : character_change_array;
+}
+
+/* @recomp: Splitscreen - every looping or attached emitter is summed through here: 9 call
+ * sites in the per-frame update func_global_asm_806057F8, the map's ambient loops in 80603450
+ * (jal at 0x806040B4), and room ambience in 80664044 below. It is also the ONLY caller of
+ * func_global_asm_80602E6C (RecompiledFuncs funcs_12.c). 80602E6C computes distance, the
+ * vertical and behind-camera cuts, and pan from character_change_array[0]: the base is loaded
+ * with a plain lw at 0x80602E78, 0x80602FA0, 0x806030C0 and 0x806030DC and never indexed. So for
+ * this one call, point character_change_array at the nearest player's record and put it back.
+ * Nothing 80602E6C calls reads it (80665E48, 80612D1C and 80612D10 are angle/trig helpers). */
+RECOMP_PATCH f32 func_global_asm_80603340(f32 arg0, f32 arg1, f32 arg2, u8 arg3, u8 arg4, f32 arg5) {
+    f32 temp_f0;
+    f32 temp_f2;
+    /* SS-INSTR BEGIN */
+    CharacterChange *ss_saved_cc = character_change_array;
+    character_change_array = ss_nearest_listener(arg0, arg1, arg2);
+    /* SS-INSTR END */
+
+    temp_f0 = func_global_asm_80602E6C(arg0, arg1, arg2, arg3, arg4, arg5);
+    /* SS-INSTR BEGIN */
+    character_change_array = ss_saved_cc;
+    /* SS-INSTR END */
+    if (temp_f0 < 10.0f) {
+        return 0.0f;
+    }
+    temp_f2 = D_global_asm_80770DDC * 0.007874015748031496;
+    D_global_asm_80770DE8 += temp_f0 * temp_f2;
+    D_global_asm_80770DEC += temp_f0 * (1.0f - temp_f2);
+    if (D_global_asm_80770DE0 > 0.0f) {
+        D_global_asm_80770DF0 += temp_f0 * D_global_asm_80770DE0;
+    }
+    if (D_global_asm_80770DE0 < 0.0f) {
+        D_global_asm_80770DF4 -= temp_f0 * D_global_asm_80770DE0;
+    }
+    return temp_f0;
+}
+
+/* Room-ambience emitter table (code_68AA0.c). Copied exactly: the vanilla loop reads unk7[j]
+ * for j up to 4, deliberately past the declared one-element array into unk8/unk9/unkA, so the
+ * layout (stride 0xC) must not change. Renamed to avoid clashing with the decomp's typedef. */
+typedef struct {
+    s16 unk0;
+    s16 unk2;
+    s16 unk4;
+    u8 unk6;
+    s8 unk7[1];
+    s8 unk8[1];
+    s8 unk9;
+    s16 unkA;
+} SsStruct807F9420;
+
+extern SsStruct807F9420 *D_global_asm_807F9420;
+extern s16 D_global_asm_807F9424;
+
+/* Is a player other than player 1 standing in `chunk`? Adventure splitscreen only. */
+static s32 ss_other_player_in_chunk(s32 chunk) {
+    s32 i;
+
+    if ((chunk < 0) || !ss_adventure_splitscreen()) {
+        return FALSE;
+    }
+    for (i = 1; (i < cc_number_of_players) && (i < 4); i++) {
+        if (character_change_array[i].does_player_exist && (character_change_array[i].chunk == chunk)) {
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
+
+/* @recomp: Splitscreen - room ambience plays when ANY player's camera is in the emitter's chunks.
+ * Each emitter lists up to five chunks (unk7[], -1 terminated) and was kept only when
+ * character_change_array[0].chunk (player 1's camera) was among them (code_68AA0.c:79; recompiled
+ * 0x806640D4 reads the base without an index). So a room's ambience was dropped before any
+ * distance test unless player 1 was in it. It now also counts when another player's camera is
+ * there; 80603340 above then measures it from the nearest camera. */
+RECOMP_PATCH void func_global_asm_80664044(u8 arg0, u8 arg1, u8 arg2, f32 arg3) {
+    s32 new_var;
+    s32 found;
+    s32 j;
+    s32 i;
+
+    for (i = 0; i < D_global_asm_807F9424; i++) {
+        if (arg0 == D_global_asm_807F9420[i].unk6) {
+            new_var = TRUE;
+            j = 0;
+            found = FALSE;
+            while (TRUE) {
+                if (D_global_asm_807F9420[i].unk7[j] == (*character_change_array).chunk) {
+                    found = new_var;
+                }
+                /* SS-INSTR BEGIN */
+                else if (ss_other_player_in_chunk(D_global_asm_807F9420[i].unk7[j])) {
+                    found = new_var;
+                }
+                /* SS-INSTR END */
+
+                // fake match
+                if (1) {
+                }
+
+                j++;
+                if (((j >= 5) || found) || (D_global_asm_807F9420[i].unk7[j] == -1)) {
+                    break;
+                }
+            }
+
+            if (found) {
+                func_global_asm_80603340(D_global_asm_807F9420[i].unk0, D_global_asm_807F9420[i].unk2, D_global_asm_807F9420[i].unk4, arg1, arg2, arg3);
+            }
+        }
+    }
+}
+
+/* @recomp: Splitscreen - a banana bunch makes a sound in co-op (2026-11-25).
+ *
+ * In single player a bunch spawns five single bananas that fly to the HUD
+ * (func_global_asm_806F50C8), and each one plays the single-banana sound 0x2A0 when it lands
+ * (func_global_asm_806F79E0, cases 0xA/0xD/0x16/0x1E/0x1F). With 2+ players vanilla takes the
+ * Kong Battle path instead: each banana is credited straight away through
+ * func_global_asm_806F54E0, which plays nothing for these types, and the pickup's own
+ * 806F79E0(0x2B) is silent too (code_F9450.c, case 0x2B: break). So bunches were silent in
+ * co-op. Keep the immediate credit, since the fly-to-HUD queue is player 1's HUD, and play the
+ * single-banana sound once for the bunch. */
+RECOMP_PATCH void func_global_asm_806F58A0(u8 arg0, s16 arg1, Actor *arg2) {
+    s32 var_s0;
+    s32 i;
+    f32 x, y, z;
+    f32 xRot, yRot, zRot;
+    f32 scale;
+    f32 sp60;
+    s16 var_s2;
+
+    if (cc_number_of_players == 1) {
+        func_global_asm_806357F8(arg1, &x, &y, &z, &xRot, &yRot, &zRot, &scale, &sp60, 1);
+    }
+
+    switch (arg2->unk58) {
+        case ACTOR_DIDDY:
+            var_s2 = 0xA;
+            break;
+        case ACTOR_TINY:
+            var_s2 = 0x16;
+            break;
+        case ACTOR_LANKY:
+        case ACTOR_ENGUARDE:
+            var_s2 = 0x1E;
+            break;
+        case ACTOR_CHUNKY:
+        case ACTOR_KRUSHA:
+            var_s2 = 0x1F;
+            break;
+        case ACTOR_DK:
+        case ACTOR_RAMBI:
+            var_s2 = 0xD;
+            break;
+        default:
+            var_s2 = 0xD;
+            break;
+    }
+    var_s0 = 0;
+    for (i = 0; i != 5; i++) {
+        if (cc_number_of_players == 1) {
+            func_global_asm_806F50C8(func_global_asm_80632630(var_s2, x, y, z, 0.0f, 0), var_s2, var_s0, 1, 0, 1);
+        } else {
+            func_global_asm_806F54E0(arg0, var_s2, 0);
+            /* SS-INSTR BEGIN */
+            if ((i == 0) && ss_adventure_splitscreen()) {
+                func_global_asm_806F79E0(var_s2, arg0);
+            }
+            /* SS-INSTR END */
+        }
+        var_s0 += 3;
+    }
+}
+
+void func_global_asm_80613194(Actor *actor, s16 arg1); /* functions.h:498 */
+s16 playSoundAtPosition(f32 x, f32 y, f32 z, s16 arg3, u8 arg4, s16 arg5, u8 arg6, u8 arg7, f32 arg8, u8 arg9); /* functions.h:293 */
+
+/* @recomp: Splitscreen - Krusha is Chunky's double in Adventure co-op (2026-11-27), so a Gorilla
+ * Gone pad must sound like Chunky's. Vanilla gives a non-Chunky actor only the gameplay flag
+ * (PaaD->unk1F0 0x40) and the shadow_opacity fade to 100 in the countdown (code_CEAE0.c:737-744).
+ * The model swap to Chunky's Gorilla Gone model 0x10 is skipped on purpose for Krusha: it is a
+ * whole replacement model, so he would turn into a ghostly Chunky. Only the sfx and the music are
+ * added. Verified against the decomp by tools/ss_verify_patch.py (code_F56F0.c:361-372). */
+RECOMP_PATCH void func_global_asm_806F1250(Actor *arg0) {
+    PlayerAdditionalActorData *PaaD = arg0->PaaD;
+    if (arg0->unk58 == ACTOR_CHUNKY) {
+        func_global_asm_80613194(arg0, 0x10);
+        playSoundAtPosition(arg0->x_position, arg0->y_position, arg0->z_position, 0x2E2, 0xFF, 0xA0, 0, 0x32, 0.0f, 0);
+        if ((D_global_asm_807FBB68 & 2) == 0) {
+            // Gorilla Gone
+            playSong(MUSIC_108_GORILLA_GONE, 1.0f);
+        }
+    }
+    /* SS-INSTR BEGIN */
+    else if ((arg0->unk58 == ACTOR_KRUSHA) && ss_adventure_splitscreen()) {
+        playSoundAtPosition(arg0->x_position, arg0->y_position, arg0->z_position, 0x2E2, 0xFF, 0xA0, 0, 0x32, 0.0f, 0);
+        if ((D_global_asm_807FBB68 & 2) == 0) {
+            playSong(MUSIC_108_GORILLA_GONE, 1.0f);
+        }
+    }
+    /* SS-INSTR END */
+    PaaD->unk1F0 |= 0x40;
+}
+
+void func_global_asm_80613214(Actor *actor); /* functions.h:500 */
+void func_global_asm_80602B60(s32 arg0, u8 arg1); /* functions.h:271 */
+
+/* @recomp: Splitscreen - the end of Gorilla Gone, the stop paired with the start above
+ * (2026-11-28). The 806F1250 patch starts the Gorilla Gone song (0x6C, MUSIC_108) for Krusha, but
+ * vanilla stops it here only for ACTOR_CHUNKY.
+ * When the effect simply runs out, the countdown already stops 0x6C for every Kong before calling
+ * this: 806CB53C at 0x806CBC5C, code_CEAE0.c:753-756, with no actor-type test. So this branch matters
+ * only when the effect ends EARLY, through 806C93E4 (code_CC800.c:579) - a bananaport or an exit
+ * taken while Gorilla Gone is active (806E56EC case 9 and cases 5/3, 0x806834DC). That path clears
+ * unk1F0 0x40, so the countdown's stop never runs, and Krusha's song kept playing until something
+ * else replaced the music. (The first version of this comment named the wrong mechanism; corrected
+ * in the 2026-11-28 fix review.) 80602B60 clears a slot only if it holds 0x6C, so the stop is a no-op
+ * when the start was skipped (D_global_asm_807FBB68 & 2).
+ * Krusha's model was never swapped, so the 80613214 model restore is not added, only the stop. The
+ * gate is the start's own gate, so the two stay paired. 21 instructions, matched (RecompiledFuncs
+ * agrees with the decomp line for line). Verified against the decomp by tools/ss_verify_patch.py
+ * (code_F56F0.c:374-381). */
+RECOMP_PATCH void func_global_asm_806F12FC(Actor *actor) {
+    PlayerAdditionalActorData *PaaD = actor->PaaD;
+    if (actor->unk58 == ACTOR_CHUNKY) {
+        func_global_asm_80613214(actor);
+        func_global_asm_80602B60(0x6C, 0);
+    }
+    /* SS-INSTR BEGIN */
+    else if ((actor->unk58 == ACTOR_KRUSHA) && ss_adventure_splitscreen()) {
+        func_global_asm_80602B60(0x6C, 0);
+    }
+    /* SS-INSTR END */
+    PaaD->unk1F0 &= ~0x40;
+}
+
+/* @recomp: Splitscreen - a player's own-tile viewport gets the TILED alignment (2026-11-28).
+ * 806FEDB0(dl, p) loads player p's tile viewport and scissor for the first-person overlays drawn
+ * from the overlay drain AFTER the viewport loop: the sniper scope and reticle, the fairy-camera
+ * frame and shutter, the cannon lens and the fairy-photo result (callers 806FEF7C and siblings,
+ * plus the patched ones at patches_ui.c ~1259/2045/5320). The loop's TILED alignment is reset to
+ * NONE straight after the loop, and RT64 latches the alignment when gSPViewport is issued
+ * (rt64_rsp.cpp:898-914). A NONE viewport narrower than the frame is compressed into its 4:3 band
+ * and its projection is not aspect-corrected (rt64_framebuffer_renderer.cpp:1499-1505,
+ * rt64_projection_processor.cpp:95-101). So in a half-width tile (3P bottom, 4P) the scope mask
+ * and shutter covered only the tile's centre 4:3 part, the reticle was off, and the outer strips
+ * showed the world unmasked. Which tile a player had decided it: the "only some screens" part of
+ * the widescreen report (vis-viewport-806fedb0-firstperson-overlays,
+ * vis-shared-806FEDB0-overlays-not-tiled). Marking the viewport TILED maps it across the widened
+ * tile and aspect-corrects it like the tile's own 3D, which is what the overlays' widescreen
+ * scaling already assumes in single player's full-width view. The alignment is reset to NONE
+ * straight after, as the drain expects. Inside the loop, the only caller is the sun (player 1's
+ * tile, 80707980), and 8062C29C re-asserts TILED with its own viewport after the sky pass.
+ * Adventure splitscreen only (AB4 >= 2): single player and Kong Battle emit exactly the vanilla
+ * list. Verified against the decomp by tools/ss_verify_patch.py (code_103AB0.c:32-48). */
+RECOMP_PATCH Gfx *func_global_asm_806FEDB0(Gfx *dl, u8 arg1) {
+    gDPPipeSync(dl++);
+    /* SS-INSTR BEGIN */
+    if ((D_global_asm_80750AB4 >= 2) && ss_adventure_splitscreen()) {
+        gEXSetViewportAlign(dl++, G_EX_ORIGIN_TILED, 0, 0);
+    }
+    /* SS-INSTR END */
+    gSPViewport(dl++, osVirtualToPhysical(&character_change_array[arg1].unk250[D_global_asm_807444FC]));
+    /* SS-INSTR BEGIN */
+    if ((D_global_asm_80750AB4 >= 2) && ss_adventure_splitscreen()) {
+        gEXSetViewportAlign(dl++, G_EX_ORIGIN_NONE, 0, 0);
+    }
+    /* SS-INSTR END */
+    gDPSetScissor(
+        dl++,
+        G_SC_NON_INTERLACE,
+        character_change_array[arg1].unk270[0],
+        character_change_array[arg1].unk270[1],
+        character_change_array[arg1].unk270[2],
+        character_change_array[arg1].unk270[3]
+    );
+    gSPDisplayList(dl++, &D_1000118);
+    gDPSetCombineMode(dl++, G_CC_MODULATEIA_PRIM, G_CC_MODULATEIA_PRIM);
+    gDPSetRenderMode(dl++, G_RM_CLD_SURF, G_RM_CLD_SURF2);
+    gSPMatrix(dl++, &D_2000080, G_MTX_NOPUSH | G_MTX_LOAD | G_MTX_PROJECTION);
+    return dl;
+}
+
+/* @recomp: Splitscreen - size-filtered walls test the COLLIDING Kong, not player 1 (2026-11-28).
+ *
+ * Every wall triangle carries a filter code (+0x50), and the collision loop skips the wall when
+ * 80672CBC(code) returns 0 (code_77B90.s:1083-1090). The moving actor's type is
+ * D_global_asm_807FB53C (set per collision by 80672C70(actor->unk58), code_70FD0.c:1033/1482), but
+ * the SIZE and state it is compared with were read from player 1: character_change_array[0].unk2C0
+ * (cases 2, 3 and 7) and gPlayerPointer->PaaD (cases 6 and 7). In co-op that meant:
+ * - With Tiny as player 2-4, Mini Monkey did not let her through the small-Tiny-only walls
+ *   (code 2), and the walls meant to stop small Tiny (code 3) did not, because player 1 was
+ *   normal size. Mini Monkey passages could not be done by Tiny unless she was player 1.
+ * - While player 1 was Hunky Chunky, a normal-size Tiny elsewhere walked through Mini Monkey walls.
+ * - Hunky Chunky as player 2-4 walked THROUGH the code-7 walls that stop big Chunky.
+ * (A TRUE return makes the wall solid; the collision loop skips the wall on FALSE.)
+ * Found by the 2026-11-28 player-2-4 audit (p24-wall-filter-p1-size, confirmed in
+ * RecompiledFuncs: case 2 0x80672D38/0x80672D40, case 3 0x80672D6C/0x80672D74, case 6
+ * 0x80672DC4-0x80672DD4).
+ *
+ * The vanilla body is kept verbatim. Inside the SS-INSTR block, block-scope locals SHADOW the three
+ * globals it reads, so its unchanged statements read the colliding player's entry:
+ * - character_change_array: the entry of the player whose Kong has this actor type. Normally that
+ *   is the player being ticked (a player's collision runs in its own tick, where 8067B100 has set
+ *   cc_player_index); otherwise the first in-use player of that type (two players on one Kong is
+ *   the only ambiguity left).
+ * - gPlayerPointer: that player's actor.
+ * - D_global_asm_807FB53C: the type, with Krusha (7) read as Chunky (6), so the code-7 walls that
+ *   stop a Hunky Chunky stop a Hunky Krusha too, the double he is (ARCHITECTURE.md §7). Only case 7
+ *   can tell 6 and 7 apart.
+ * Outside Adventure splitscreen every local equals its global, so single player and Kong Battle
+ * are unchanged. The initialisers are helper calls, because a local cannot read the global it
+ * shadows. Verified against the decomp by tools/ss_verify_patch.py (code_70FD0.c:1789-1840). */
+extern s32 D_global_asm_807FB53C;
+extern u8 D_global_asm_807FB548;
+static CharacterChange *ss_wall_cc(void) {
+    s32 t = D_global_asm_807FB53C;
+    s32 i;
+    if (!ss_adventure_splitscreen() || (character_change_array == NULL)) {
+        return character_change_array;
+    }
+    if ((cc_player_index < cc_number_of_players) && character_change_array[cc_player_index].does_player_exist &&
+        (character_change_array[cc_player_index].playerPointer != NULL) &&
+        (character_change_array[cc_player_index].playerPointer->unk58 == t)) {
+        return &character_change_array[cc_player_index];
+    }
+    for (i = 0; i < cc_number_of_players; i++) {
+        if (character_change_array[i].does_player_exist && (character_change_array[i].playerPointer != NULL) &&
+            (character_change_array[i].playerPointer->unk58 == t)) {
+            return &character_change_array[i];
+        }
+    }
+    return character_change_array;
+}
+static Actor *ss_wall_player(void) {
+    CharacterChange *cc;
+    if (!ss_adventure_splitscreen()) {
+        return gPlayerPointer;
+    }
+    cc = ss_wall_cc();
+    return ((cc != NULL) && (cc->playerPointer != NULL)) ? cc->playerPointer : gPlayerPointer;
+}
+static s32 ss_wall_type(void) {
+    if ((D_global_asm_807FB53C == ACTOR_KRUSHA) && ss_adventure_splitscreen()) {
+        return ACTOR_CHUNKY;
+    }
+    return D_global_asm_807FB53C;
+}
+RECOMP_PATCH s32 func_global_asm_80672CBC(s8 arg0) {
+    PlayerAdditionalActorData *PaaD;
+    /* SS-INSTR BEGIN */
+    CharacterChange *character_change_array = ss_wall_cc();
+    Actor *gPlayerPointer = ss_wall_player();
+    s32 D_global_asm_807FB53C = ss_wall_type();
+    /* SS-INSTR END */
+
+    switch (arg0) {
+        case 0:
+            if (D_global_asm_807FB53C == 0xBC) {
+                return TRUE;
+            }
+            break;
+        case 1:
+            if (D_global_asm_807FB53C != 0xBC) {
+                return TRUE;
+            }
+            break;
+        case 2:
+            if ((D_global_asm_807FB53C != 5) || (character_change_array->unk2C0 == 1)) {
+                return TRUE;
+            }
+            break;
+        case 3:
+            if ((D_global_asm_807FB53C == 5) && (character_change_array->unk2C0 != 1)) {
+                return TRUE;
+            }
+            break;
+        case 4:
+            if (D_global_asm_807FB53C == 8) {
+                return TRUE;
+            }
+            break;
+        case 5:
+            D_global_asm_807FB548 = 1;
+            return TRUE;
+        case 6:
+            PaaD = gPlayerPointer->PaaD;
+            if ((D_global_asm_807FB53C == 3) && (PaaD->unk1A3 != 0)) {
+                return TRUE;
+            }
+            break;
+        case 7:
+            PaaD = gPlayerPointer->PaaD;
+            if ((D_global_asm_807FB53C == 6) && ((character_change_array->unk2C0 != 1) || (PaaD->unk1CC != PaaD->unk1C0))) {
+                return TRUE;
+            }
+            break;
+        case 8:
+            if (D_global_asm_807FB53C == 9) {
+                return TRUE;
+            }
+            break;
+    }
+    return FALSE;
 }

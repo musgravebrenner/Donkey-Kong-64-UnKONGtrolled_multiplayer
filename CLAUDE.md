@@ -10,9 +10,13 @@ The deliverable is a downloadable `.nrm` mod plus the engine changes it depends 
 
 ## Hard rules — these override default behaviour
 
-1. **Never launch the game, and never kill a running instance.** The user runs every play-test.
-   Claude's own launches die in renderer init (`0xC0000409`) even on pristine source with no mod —
-   that is environmental, not a bug, and not worth re-diagnosing.
+1. **Launch the game only through `tools/ss_autotest.py`, and never kill an instance you did not
+   start.** The user authorised agent-run automated play-tests on 2026-12-13. The runner refuses
+   if the game is already running (that instance is the user's), keeps saves, config and mods in
+   a throwaway `autotest_runs/<run>/home`, and the game ends itself. Ask the user to play only for
+   what a scenario cannot judge: feel, and anything visual. The old "renderer init `0xC0000409`"
+   death was never environmental: those launches ran from `build-cmake/`, which has no `assets/`
+   folder, and `abort()` exits with `0xC0000409`. From the repo root it boots fine.
 2. **Before replacing `build-cmake/DK64Recompiled.exe` or the deployed `.nrm`, check whether the
    game is running and ask the user to close it.** `tools/ss_deploy.py` does this for you and
    refuses rather than terminating anything.
@@ -36,6 +40,21 @@ The deliverable is a downloadable `.nrm` mod plus the engine changes it depends 
 
 ## The test cycle
 
+**Automated first.** If a scenario can check the change, run it yourself. It builds whatever is
+stale, plays the situation with virtual controllers, and prints PASS/FAIL with the evidence (about
+45 s per run). Write a scenario for the change if none covers it.
+[docs/splitscreen/AUTOTEST.md](docs/splitscreen/AUTOTEST.md) describes how.
+
+```bash
+python mods/dk64_splitscreen_main_game/tools/ss_autotest.py --list
+python mods/dk64_splitscreen_main_game/tools/ss_autotest.py coop_smoke --players 2
+```
+
+Exit codes: `0` PASS, `1` FAIL, `2` no verdict (crash, hang, timeout, never started). Only a PASS
+from a run whose calibration checks also passed means anything.
+
+**Manual, for what a scenario cannot judge:**
+
 ```bash
 # 1. build exactly what is stale, deploy, verify checksums, clear the log
 python mods/dk64_splitscreen_main_game/tools/ss_deploy.py
@@ -55,7 +74,9 @@ python mods/dk64_splitscreen_main_game/tools/ss_logcheck.py diff \
 
 `ss_deploy.py --check` reports staleness without building.
 
-**If the game crashed:** `python mods/dk64_splitscreen_main_game/tools/ss_crash.py`. The engine's crash
+**If the game crashed:** `python mods/dk64_splitscreen_main_game/tools/ss_crash.py [crash-log]` (an
+autotest run keeps its own crash log in its run folder). It omits names for a crash older than the
+current map, because they would be wrong. The engine's crash
 recorder (`dk64_crash_veh`, `src/main/main.cpp`) appends the fault and call stack to
 `%LOCALAPPDATA%\DK64Recompiled\dk64_crash.log`, and this names the frames, recompiled N64
 functions included, through `build-cmake/DK64Recompiled.map`. Windows Error Reporting alone only
@@ -79,6 +100,7 @@ Runtime diagnostics land in `%LOCALAPPDATA%\DK64Recompiled\dk64_input_debug.log`
 | [docs/splitscreen/ARCHITECTURE.md](docs/splitscreen/ARCHITECTURE.md) | Understanding *why* a bug exists. The shared-state map, and the subsystem status table. |
 | [docs/splitscreen/DEBUGGING_PLAYBOOK.md](docs/splitscreen/DEBUGGING_PLAYBOOK.md) | A symptom needs diagnosing. Symptom → likely cause, plus the investigation rules. |
 | [docs/splitscreen/TELEMETRY.md](docs/splitscreen/TELEMETRY.md) | Adding or reading instrumentation. Record format, invariants, verbosity. |
+| [docs/splitscreen/AUTOTEST.md](docs/splitscreen/AUTOTEST.md) | Running or writing an automated play-test scenario. |
 | [README.md](README.md) § Local Splitscreen Multiplayer | The user-facing account of every base-engine change and why it was unavoidable. |
 
 ---

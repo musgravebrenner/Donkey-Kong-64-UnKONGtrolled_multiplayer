@@ -37,10 +37,13 @@ u8 calculate_active_player_count(u8 unlocked_count) {
 
 void assign_active_player_kongs(UnlockedKongsInfo *info, u8 active_count) {
     u8 i;
+    /* Krusha (2026-11-27): the roster is the unlocked Kongs then, only while Chunky is locked,
+     * KONG_KRUSHA (5) - so player i gets the i-th of [DK, Diddy, Lanky, Tiny, Chunky or Krusha]
+     * and Chunky and Krusha are never both handed out. */
     for (i = 0; i < active_count; i++) {
-        if (i < info->unlocked_count) {
-            s_active_player_kongs[i] = info->unlocked_kongs[i];
-            current_character_index[i] = info->unlocked_kongs[i];
+        if (i < info->roster_count) {
+            s_active_player_kongs[i] = info->roster[i];
+            current_character_index[i] = info->roster[i];
         }
     }
 }

@@ -635,6 +635,7 @@ s16 playSound(s16 arg0, s32 arg1, f32 arg2, f32 arg3, u8 arg4, u8 arg5);
 void addActorToTextOverlayRenderArray(void *arg0, Actor *arg1, u8 arg2);
 void func_global_asm_80699070(s16 *arg0, s16 *arg1, f32 x1, f32 y1, f32 z1, f32 x2, f32 y2, f32 z2);
 u8 setAction(s16 actionIndex, Actor *actor, u8 playerIndex);
+int ss_adventure_splitscreen(void); /* patches_ui.c */
 s32 deleteActor(Actor*);
 extern PlayerAdditionalActorData *extra_player_info_pointer;
 
@@ -723,6 +724,14 @@ RECOMP_PATCH void func_global_asm_80699284(void) {
     }
     if ((sp5F) || !(aaD->unk0->unk1F0 & 0x8000)) {
         if (aaD->unk0->unk1EC == 1) {
+            /* SS-INSTR BEGIN */
+            /* @recomp: Splitscreen - aaD->unk0 is the photographer's PaaD (code_CEAE0.c:3098), so
+             * its unk1A4 is the photographer's player index; vanilla hard-codes player 0 and
+             * would play the capture action on player 1 for anyone's photo (batch 2). */
+            if (ss_adventure_splitscreen()) {
+                setAction(0x58, NULL, aaD->unk0->unk1A4);
+            } else
+            /* SS-INSTR END */
             setAction(0x58, NULL, 0);
         }
         func_global_asm_80605314(gCurrentActorPointer, 0);

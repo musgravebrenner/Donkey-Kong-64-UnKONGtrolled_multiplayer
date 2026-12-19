@@ -96,12 +96,34 @@ script is running**. Every offset in it is right. The object is wrong: in the Se
 emissions came from object **19** while the player on the bananaport read `padid=21`. Nobody ever
 stands on 19, so the test matched no one — player 1 included.
 
-Current hypothesis (2026-10-26, awaiting capture): the warp block on 19 is gated by condition
+Hypothesis of 2026-10-26, **disproven the same day** (the `0x01(20,0,0)` capture in `us.toml`
+replaced it with the state write described below): the warp block on 19 is gated by condition
 `0x31`, which reads another object's script state via the slot table `D_global_asm_807F6240`
 (`s16[600]`). The hook now also matches players standing on any object a `0x31` condition in the
 block points at, and logs the block's conditions once per object per map (`ev=propblock`), so the
 log states the trigger chain outright. The block is readable because the runner
 `func_global_asm_8063E0D4` keeps it in `$s2` and `8063FA48` never writes `$s2`.
+
+**The pad pair is a state machine, and it assumed one player (2026-12-18).** The scripts of all
+ten DK Isles pads, dumped whole, are the same apart from ids, flags and partner slot (listed at
+`ss_bp_arm_override`, `src/game/recomp_api.cpp`). A player locked on pad A, with A in state 1,
+makes A's script write 20 **directly** into partner B's state (`0x05` -> `806418E8`, every frame).
+B in state 20 mails the warp to that player and drops to 0, then back to 1. With a Kong waiting on
+19, pad 19 re-armed 21 every frame. Pad 21 ticks first, so it began every run in state 20 and never
+in state 1, which meant it could not arm 19 for a second Kong standing on 21: that Kong's Z was a
+crouch (`coop_bananaport_stacked`). Two fixes, Adventure co-op only:
+
+- **The `8063EA14` entry hook** lets the block that arms the partner treat state 20 as 1. It
+  recognises the block by its `0x05(slot, 20, 0)` execution, so no other script's state test
+  changes. Both pads of a pair can then be armed at once, each for the Kong on the other.
+- **The `0x80641578` routing hook** ranks the links. A linked pad beats the emitter itself
+  unless the gating block asks for a player on the emitter (`0x02`/`0x0D`). Without that, the
+  Kong waiting on 19 received 19's own warp. A type-5 warp also goes to every other player in
+  the top tier (`ev=padwarp_also`), because each actor drains its message queue every tick and
+  the Z handler reads it only on the press frame. Two Kongs sharing a pad therefore each get it.
+
+Measured: `coop_bananaport`, `_stacked` and `_shared` pass in 1P-4P. Every warp starts 3 ticks
+after Z, and the waiting Kongs move 0 units.
 
 Other prop-script sites that also mean "player 1" and are worth checking against Funky/Cranky and
 the Tag Barrel: opcode sending `0x400000` (`code_42630.c:1638`), and conditions `0x19 0x1A 0x1B
@@ -214,6 +236,557 @@ chosen player, the banana count he would feed from (`cb`), and his control state
 player stands on the pad means the pad never sends; `type0=3 val0=1` with `cb=0` means the count is
 being read from the wrong place.
 
+
+**Resolved 2026-12-18, by automated play-test** (`coop_scoff_feed`, `coop_scoff_feed_crowd`,
+AUTOTEST.md). The 2026-11-01 patch to the pad's banana test was right but not enough. The
+map-42 script dump shows the pad's sequence. Block 2 fires when a Kong is locked on it in state 1
+and `0x06(9)` passes; it runs execution `0x19` (the feeding pose, `setAction(71)`) and starts a
+10-tick timer. Block 3 then sends Scoff the feed request (`0x59`). Two more player-1 assumptions
+sat on that path:
+
+- **Scoff's feeder was the player nearest him.** The feed amount and the Kong credited both come
+  from that player (the `806BE09C` entry hook). With DK locked on the pad 229 units from Scoff and
+  Diddy standing 70 from him, Scoff ate Diddy's 3 bananas and DK kept his. On Diddy's own turn he
+  had none left, so the pad never fired. This matches the user's "still only works for player 1".
+  The feeder is now the player on the pad, latched for the whole feed (`ss_scoff_feeder`). A
+  lock-only test was not enough: the pose unlocks the Kong, and the request arrives 11 ticks
+  later, when nobody is locked. So "on the pad" also means `unk10C == 0` while in the pose
+  (`0x6C`).
+- **The feeding pose went to player 1.** Execution `0x19` is `setAction(args[0], NULL, 0)`, and
+  index 0 is hardcoded. On player 2's turn, player 1 was frozen in `0x6C` for 201 ticks wherever
+  they stood, and player 2 never posed. A marker on that `jal` (`0x8064108C`) plus `setAction`'s
+  entry hook now re-address it to the player standing on the prop (`ev=propaction`). The fix
+  covers every prop script that uses `0x19`, not just this pad.
+
+With several Kongs on the pad, the pad's banana test (`8064F358`), the pose and the feeder all
+pick the first locked Kong that holds bananas for the level. That case has not been tested.
+---
+
+## 6. Sound and controls in co-op: why they differ from single player (2026-11-24/25)
+
+A sweep for "sound and controls feel different in co-op" found three causes behind almost every
+item. It ran 10 investigators and 7 adversarial verifiers over every function that reads
+`cc_number_of_players`, the arena bit, input state, or plays a sound tied to a player, and the
+headline items were re-read against RecompiledFuncs. The full machine-readable findings were
+temporary (a session scratchpad), so this section is the record.
+
+1. **Kong Battle rules switched on in Adventure.** The mod forces `cc_number_of_players >= 2`
+   and ORs the arena bit `0x04000000` into `D_global_asm_807FBB64`. Vanilla reads both as "this
+   is a versus match". This is the same class as the no-weapons (`80714608`) and
+   10-hits-per-melon (`8070943C`) fixes.
+2. **"The listener" and "the player" mean player 1.** Some code reads `character_change_array[0]`,
+   `gPlayerPointer`, `current_character_index[0]`, `D_807ECD58` or `newly_pressed_input_copy`.
+3. **Stale current-player state outside the player pass**, the same trap as `cc_player_index`
+   (§4): `gCurrentPlayer` / `extra_player_info_pointer` read in an actor or camera tick.
+
+**Do not remove the arena bit to fix class 1.** The co-op death paths rely on it (status table,
+"Co-op death"). Make each reader ignore it in Adventure instead. The predicate is
+`ss_adventure_splitscreen()` in patches, and `ss_adv_split(rdram)` (`src/game/recomp_api.cpp`) in
+`us.toml` hooks. Both mean 2+ players, Adventure mode, and not a Kong Battle arena (maps 107, 109,
+190, 192), so Kong Battle keeps its vanilla rules as the working baseline.
+
+### The listener model (sound)
+
+| Sound | Who it is measured from | Status |
+|---|---|---|
+| One-shots (`playSoundAtPosition`, `0x806086CC`) | Nearest player's camera, for volume AND pan; the elevation cut only with 1 player (`0x80608A50`) | Vanilla multiplayer design, kept |
+| Kong voices (`80609B80`) | The player's own camera | Correct |
+| Looping / attached emitters (`80603340` -> `80602E6C`) | Was player 1's camera only | **Fixed**: nearest camera (`patches_ui.c`) |
+| Room ambience gate (`80664044`) | Was player 1's chunk only | **Fixed**: any player's chunk |
+| Music zones, region songs (`80603450`, `80602498`), global echo `D_8077058E` | Player 1's camera | **By decision** (user, 2026-11-25): one shared music bus, player 1 leads |
+| Underwater muffle/reverb (tail of `806057F8`) | Player 1's camera, and gated off with 2+ players | **Gate fixed**; follows player 1 like the music |
+
+A correction for anyone re-reading old notes: the stereo pan is NOT dropped with 2+ players. It is
+computed from the nearest camera, and only the elevation cut is single-player-only.
+
+### Fixed 2026-11-25, awaiting play-test
+
+All in `us.toml` ("Single-player rules in Adventure co-op") unless noted:
+
+- **Camera.** Follow Cam is no longer forced (`80621174`, `patches/sound_options_patches.c`). The
+  camera distance row is no longer the Kong Battle row 6 (`8062217C`, `80622334`). R re-centres
+  instead of Kong Battle lock-on (`806E607C`, `806E61D0`).
+  `get_analog_allowed(owner)` checks the camera's own Kong, not the last-ticked player.
+- **Combat and movement.**
+  - The post-hit invulnerability window is restored (`806EE2B8`, `806EE454`, and all six count
+    tests in `806EEAF8`, including Kong Battle's repeat-hit filter and hit attribution).
+  - Players cannot hurt each other (`80679DC4`, 2026-12-14, verified by autotest; see the Open
+    row "Player 1 loses a health segment on co-op arrival").
+  - Z + C-Left cancels a Kong ability again (`806CB53C`).
+  - Homing shots no longer target teammates (`80690C60`), and shot lifetime is no longer ×1.4.
+  - Dive, vines, oranges and barrel throwing need the move to be learnt again.
+  - Hunky Chunky keeps his bounce immunity (`806ECE2C`).
+  - The wall-slide stop no longer sticks on (`806CA5F8`).
+- **Ammo, crystals and instruments.** Caps are the single-player values from record 0 for the
+  player's own Kong (`806F8EDC`). Before, with 2+ players, every player got Kong Battle's caps
+  (homing ammo 10, crystals 3000, instrument energy 20, learnt or not), and players 2-4's standard
+  ammo and orange caps came from their empty records (50 and 20 whatever the belt).
+- **Sound.**
+  - The ammo pickup chime `0x331` plays again (`806F54E0`).
+  - Banana bunches make a sound (`806F58A0`, `patches_ui.c`).
+  - The enemy-defeat jingle and drops are back (`806A5C60`).
+  - Players 2-4 get the hit-impact sound (`80676D00`: an entry/exit swap of `gPlayerPointer`).
+  - Loops and room ambience follow the nearest camera, and underwater muffling works.
+- **Input.**
+  - Any player in play can skip or speed up a text bubble (`806A5868`, fed by `ss_pad_snapshot`
+    at the poll's exit `0x8060B108`, because the poll zeroes the other pads during cutscenes).
+    Knocked-out and paused players (`SS_PAUSE_FREEZE_BIT`) are left out.
+  - Gyro aiming is per player, through the new export `recomp_get_gyro_deltas_for_player`. The
+    old `recomp_get_gyro_deltas` keeps its signature, because other mods may import it. The
+    mouse and keyboard belong to the player on port 0. Gyro and mouse resolve the port through
+    `D_global_asm_807ECDFC`, which also covers Kong Battle's gapped joins.
+  - `get_analog_allowed` takes the camera's owner from `CaaD->unkFB`, not `CaaD->unk0`. The latter
+    is only the focus actor, which can be a non-player.
+  - A controller dropping mid-level no longer merges or shifts pads (README base change 9).
+
+### Batch 2, fixed 2026-11-27, awaiting play-test
+
+Specified by six read-only agents against RecompiledFuncs, applied from their specs, built, and
+placement-checked. The `us.toml` section is "Batch 2: objects, voids, prompts and sounds that acted
+on player 1 in co-op".
+
+**The mechanism.** Most objects were written for one player, so the fix makes the right player
+"player 1" for one object's update. An entry hook calls `ss_as_player1_begin(rdram, p, flags)`, and
+the function's single exit calls `ss_as_player1_end(rdram)` (`src/game/recomp_api.cpp`). The flags
+select what is swapped:
+
+| Flag | Swaps |
+|---|---|
+| 1 | `gPlayerPointer` |
+| 2 | `current_character_index[0]` |
+| 4 | player context: `cc_player_index`, `gCurrentPlayer`, `extra_player_info_pointer`, the current pad |
+| 8 | the HUD base |
+| 16 | the `character_change_array` base |
+| 32 | applies even for p == 0, because in an actor's update the player context is stale for player 1 too |
+
+A begin with no matching end would leave the globals swapped. So the poll-exit hook unwinds any
+frame still open at the next frame and logs `ev=p1swapleak`. Any such line in the log is a bug.
+
+**Who "the right player" is, per item.**
+
+| Item | Right player | Function(s) |
+|---|---|---|
+| Transformation and Rocketbarrel barrels | Entering Kong, then the rider, else the nearest player | `8067E784`, `80681E18` |
+| Barrel cannons and the Galleon cannon | Occupant (aim, fire, camera) | `8067FB6C`, `806822FC` |
+| Gorilla Gone pad and launch sparkle | Player on the pad | `806E4D84` mod patch |
+| GB / key dance | Collector (arg1) | `806F79E0` |
+| Headphones | Toucher | `806A7BDC` |
+| Fairy photos | Photographer, in that player's own viewport | `806C5C20`, `80699284` |
+| Fairy Queen | Nearest player, latched for the sequence | `80027DC0` |
+| B. Locker; Rareware-room NPC | Nearest player, using that player's own button presses | `80027448`; `80028120` |
+| K. Lumsy button code | Any player in play | `8068AD7C` op 0x1C |
+| Rainbow-coin dirt patch | Ground-pounding player | `806A1FD8` |
+| Castle face puzzle | DK on the pad | `8064AC28` |
+| Ice Tomato | Nearest player, kept for the whole game | `806BC1E0` |
+| Mermaid | Nearest player | `806C3A8C` |
+| Vulture hoops | Diddy | `806C4AC4` |
+| Spider mini-boss end | The shrunk player | `806BB874` |
+| Enemy defeat sound | Attacker, else nearest; the chase target is the nearest player | `806B54BC`, `806B24B8` |
+
+**Other fixes in this batch.**
+
+- **Respawn voids.** Zone voids re-run the trigger cylinder test and respawn each player inside,
+  with that player's context (`ss_void_respawn`, `patches_lightning.c`). Prop op `0x5B` resolves the
+  player on the prop. The 2+ player consumable wipe in `806C9434` is skipped. Log: `ev=void`.
+- **Kong Battle rules.** Dropped ammo crates and oranges become normal collectables again
+  (`806F73A0`).
+- **Camera.**
+  - Camera release stops the owner's loop (`806224CC`), and Rocketbarrel landing stops the wearer's
+    (`8068EF54`).
+  - Camera state 0x42 reads the owner's PaaD (`8061DBD4`).
+  - A failed camera placement falls back to the owner's look-at point (`80620628`).
+  - The collision turn uses the colliding player's stick (`80677148`).
+- **Sound and rumble.**
+  - The single-voice sound path follows the nearest camera (`8060956C`).
+  - Animation sounds from non-player actors use the nearest player's size (`80616E08`, `80617238`).
+  - The battle-arena crowd hears every player's hits (`80024E38`).
+  - Explosions rumble the nearest player plus anyone within 800 units (`8067DCC0`).
+- **Cutscene input.** A camera focus shot (`8061C518`/`8061C600`: one camera, `CaaD->unkF3 = 4`,
+  e.g. feeding Scoff) now freezes only the players whose camera is in it, unless a text bubble is
+  up (`ss_cs_input_flags`, hook at `0x8060AFF8`; log `ev=cs_input why=N`).
+
+**Decisions taken.**
+
+- **Story cutscenes stay global.** Kong doors, switches, keys and map intros are `playCutscene`
+  cutscenes, and every viewport runs the cutscene bank, so freezing everyone matches what every
+  screen shows. Making them personal is a camera redesign (per-owner scoping, as for the Tag
+  Barrel), not an input fix. The Tag Barrel never froze anyone: it passes `arg2 = 0xC`, so bit 0x10
+  is never set.
+- **Music follows player 1, including event songs.** Transformation, Rocketbarrel and Baboon
+  Balloon songs started by players 2-4 are suppressed: song 0 is a no-op for `playSong` and
+  `80602B60`. The Gorilla Gone song starts and stops with the player who used the pad, so its start
+  and stop stay paired. The Giant Kosha tantrum song stays with player 1, so that item was skipped.
+
+### Per-player progress records, fixed 2026-11-28, awaiting play-test
+
+**The bug.** `PlayerProgress D_807FC950[4]` holds one record per player, stride 0x306. Each record
+has `character_progress[6]`: moves, Simian Slam, weapon, ammo belt, instrument, coins, instrument
+energy, bananas and golden bananas.
+
+- In Adventure only record 0 is loaded and saved. Records 1-3 are zeroed and never filled.
+- The mod repoints only the live pointer `D_807FD568` at record 0 (its `8067B100` patch).
+- Vanilla code that indexes `D_807FC950[player]` directly therefore gave players 2-4 an empty
+  record.
+
+The Krusha review found it in `806E4740`, the B-button handler: as player 2-4, Diddy had no Chimpy
+Charge, Lanky no B move, and Chunky no Primate Punch.
+
+**The sweep.** A multiplier scan of RecompiledFuncs flags every index whose coefficient is a
+multiple of 0x306 added onto a PlayerProgress base (scratchpad `pp_scan2.py`). It found these
+per-player reads:
+
+| Function | Reads |
+|---|---|
+| `806E4740` | B moves (Diddy, Lanky, Chunky/Krusha) |
+| `806E208C` | Tiny's moves |
+| `806392BC`, `806F6644` | Collectable weapon gates |
+| `8063EA14` | A prop-script moves condition |
+| `806F8278` | Golden banana count |
+| `806F8EDC` | Ammo-belt and instrument caps |
+| `80708DA4` | Per-player HUD draw |
+
+**The fix.**
+
+- **Reads.** In Adventure co-op, `ss_coop_progress_share` (`splitscreen_main.c`) copies record 0's
+  `character_progress` into records 1-3 at every frame top. One copy covers every reader, including
+  any the scan cannot see, such as one going through a stored pointer.
+- **Writes.** Nothing is folded back, so no unexpected writer can reach the save. The one live
+  per-player writer is the rainbow coin (`806F54E0`, 5 coins to each Kong), which lost players 2-4's
+  coins. A `us.toml` hook now points it at record 0.
+- **Other writers found.** `806C9C80` is debug-only, and `806F0D68` runs only in Kong Battle's
+  no-weapons match.
+- **Telemetry.** A write the copy discards is logged as `ev=recleak`, which `ss_logcheck.py`
+  reports as a failure. Its liveness line is `ev=recshare`.
+
+Health, melons, ammo, oranges, crystals and film are per player on purpose and are not copied.
+
+### Still open
+
+- The tail of the per-frame sound update `806057F8` (vanilla, `0x806083F4`-`0x80608408`) sets
+  `extra_player_info_pointer` to player 1's PaaD every frame. An actor that ticks before the first
+  player on the next frame therefore sees player 1's PaaD alongside another player's
+  `cc_player_index` / `gCurrentPlayer`. Not yet tied to a symptom.
+- **Sound capacity.** The one-shot pool has 20 slots and the synth voice limit is fixed, so neither
+  scales with player count. Unmeasured.
+- **Kosha tantrum gameplay.** The countdown and cutscene key off player 1's state (`80646058`).
+  Reopen it if play-testing shows player 2 at Kosha being ignored.
+- **Ice Tomato tiles.** The board squares are set by `806BD094` from outside the Ice Tomato
+  function. If that caller uses player 1, player 2 can play the game but not flip tiles.
+- **Dropped-item double pickup (accepted).** `806F73A0` runs once per player per frame, and the
+  batch-2 hook sends co-op through the single-player arm, which converts a dropped ammo crate or
+  orange into a normal collectable. `deleteActor` is deferred, so if two players touch the same
+  drop in the same frame, both calls convert it and the pickup counts twice. That is rare and
+  harmless, so it is left as is (batch-2 review B3).
+- **Batch-2 review fixes (2026-11-27).**
+  - The K. Lumsy button code is now fixed inside the `8068AD7C` patch, not with a hook. A hook
+    on a `RECOMP_PATCH`ed function never runs.
+  - The respawn hook for prop op `0x5B` resolves the prop id through `80659470`'s hash.
+  - The void-respawn fallback ignores a duplicate message for the same exit, and otherwise only
+    takes a player near the void.
+  - The headphones touch test reads `unk200` as a byte.
+  - The Ice Tomato owner is kept per board.
+  - The `80676D00` swap also matches player 1.
+  - The cutscene-input exemption requires `is_cutscene_active == 0` (the zipper sets 6).
+
+**Ruled out:** the pad-to-player mapping (the Adventure compaction is the identity while
+`D_807ECD09` is frozen at `0x0F`) and stick processing (clamp, deadzone and cap are identical per
+player, with no player-count dependence) are not causes.
+
+---
+
+## 7. Krusha as a playable co-op character (2026-11-27, awaiting play-test)
+
+**What the user decided.**
+
+- Krusha is Chunky's double. He plays on Chunky's progress record, with Chunky's moves and
+  Chunky-only content, and is never in play at the same time as Chunky.
+- He unlocks with `GLOBALFLAG_KRUSHA_MENU` (0x21), the 15-fairy reward.
+- He adds a player while Chunky is still locked: DK + Krusha makes 2P. The cap is 4.
+- The Tag Barrel gets a 6th slot for him.
+
+The `us.toml` section is "Krusha as a playable co-op character (2026-11-27)", with 43 hooks. Each
+hook's comment records the register it changes and why that is safe at that instruction.
+
+### Body vs identity
+
+Krusha keeps his own body:
+
+- `current_character_index` 5, actor type 7 (`ACTOR_KRUSHA`) and physics class 5.
+- Model 0xDB and his own animations. His skeleton has the same 23 bones as Chunky's.
+- His spawn-table entry, which Kong Battle already uses.
+
+Anything that asks "which Kong is this?" for progress or content gets the answer "Chunky" (4 /
+`ACTOR_CHUNKY` 6) through one of three host helpers in `src/game/recomp_api.cpp`:
+
+| Helper | Maps | Gate | Used where |
+|---|---|---|---|
+| `ss_krusha_kong` | Kong index 5 → 4 | `ss_adv_split` | Progress Kong, move and barrel gates, Kong-indexed flags |
+| `ss_krusha_actor` | Actor type 7 → 6 | `ss_adv_split` | Collectable filters, prop-script conditions, Kong pads, Hunky Chunky checks |
+| `ss_krusha_as_chunky` | Kong index 5 → 4 | Adventure game mode | Tables with only five Kong entries (Cranky's potion animation `806EFA3C`, the coin HUD sprite `806F9848`) |
+
+`ss_krusha_as_chunky` gates on game mode rather than `ss_adv_split` because single-player detours
+reach the same code with one player. Every helper is inert in Kong Battle, so Krusha stays vanilla
+there.
+
+### Progress: one record for two Kongs
+
+- **The progress Kong.** `806C8DE0` answers "progress Kong of player p" for the HUD counters,
+  `changeCollectableCount` and the progress pointer. It now returns 4 for Krusha, but only on its
+  non-transform path.
+  - The transform path still returns 5, because `805FF378` and `806ED6B0` use it to choose the Kong
+    to turn back into.
+  - `806ED6B0` then compares the progress Kong with the character and swaps on a mismatch. It would
+    turn an untransformed Krusha into Chunky, so it treats (4, 5) as equal.
+- **The live pointer.** `D_807FD568` holds the player's moves, weapon, ammo belt, instrument, coins
+  and bananas. The mod's `8067B100` patch is its only writer, and for Krusha it points it at
+  Chunky's sub-record.
+- **The mirror.** About fifteen sites still index `character_progress[current_character_index]`
+  directly: the weapon gates in `806F6644`, Troff 'n' Scoff, the prop-script banana gate and the
+  pause screens. Rather than hook each one, `ss_krusha_progress_mirror` (`splitscreen_main.c`)
+  keeps record 5 as a copy of record 4.
+  - Once a frame it adds whatever changed in record 5 since the last copy to record 4, then copies
+    record 4 back into record 5.
+  - Record 5 is never saved (`saveFile.c` loops `kongIndex < 5`), so this fold is also what keeps
+    those writes.
+  - It is disarmed outside Adventure splitscreen. It also skips the fold when record 5 reads
+    all-zero while its shadow does not: that is a reload, and folding it would subtract the old
+    totals from Chunky's freshly loaded record.
+- **Flags and moves.** In vanilla, Kong-indexed flags (`807319D8`: blueprints, the banana medal)
+  return -1 for Kong ≥ 5, and `setFlag` ignores -1. "Kong has all moves" (`806F6E58`) returns 0
+  for Kong ≥ 5. Both now use Chunky's entries.
+
+### Content and moves
+
+- **Collectables.** `806F6644` and `806392BC` test an item's Kong bits against the player's actor
+  type. Krusha now passes as Chunky.
+- **Prop scripts and pads.** Krusha satisfies Chunky's conditions in:
+  - prop-script conditions 0x11, 0x12, 0x14 and 0x19 (`8063EA14`);
+  - the Kong pad filter (`806E560C`, case 0xAB);
+  - the Troff 'n' Scoff pad condition (`8064F358` patch);
+  - the banana medal award (`changeCollectableCount` patch).
+- **Primate Punch** (`806E4740`). Krusha's B button took the DK/Tiny fast branch, so he could never
+  punch. He now takes Chunky's case.
+- **Pineapple Launcher** (`806E225C`). Krusha's jump-table case is Chunky's apart from the projectile
+  type, so he now fires pineapples (0x26). Kong Battle keeps his own projectile (0xAB).
+- **Triangle** (`806F03C4`). Krusha hit the switch's default case, which left the cutscene index as
+  uninitialised stack. He now takes Chunky's case.
+  - The triangle prop is not drawn for him: `806F10E8` would swap in Chunky's whole model.
+- **Hunky Chunky.**
+  - The size change already works for any Kong.
+  - The big-only checks now accept Krusha: `806769A8` collision, the `80676D00` stomp, `8072F230`,
+    and `8067618C` (Dogadon 2's weak point, without which Krusha cannot hurt him).
+  - The move barrels (`8067E784`) admit him with Chunky's moves.
+- **Gorilla Gone** (`806F1250` patch). The gameplay invisibility flag is set for any Kong. Krusha now
+  also gets Chunky's sound and song. His model is not swapped, since model 0x10 is a full Chunky
+  model, so he stays visible.
+  - The end of Gorilla Gone (`806F12FC` patch) stops the song for Krusha under the same gate.
+    When the effect runs out, the countdown already stops the song for every Kong (`806CB53C`,
+    `0x806CBC5C`). The patch matters when it ends early, through `806C93E4`: a bananaport or an
+    exit taken mid-effect. Vanilla's stop there is Chunky-only, so his song played on.
+- **Unchanged on purpose.** These need no change:
+  - Simian Slam, oranges, vines, swimming and ledges are Kong-agnostic or already have a Krusha
+    case.
+  - Sounds and animations: `code_18750` already has `ACTOR_KRUSHA` cases.
+  - Camera rows 17/18 are byte-identical to Chunky's 15/16.
+  - Shadows: `80680774` draws a transform-style shadow for Kong ≥ 5. That is cosmetic.
+
+### Players and roster (mod)
+
+- **Roster.** The roster is [DK, Diddy, Lanky, Tiny, Chunky-or-Krusha]. Krusha takes the fifth seat
+  only while Chunky is locked, so the player count is the unlocked Kongs, plus one if Krusha is
+  available and Chunky is locked. It is capped at 4 and at the number of controllers.
+- **Snapshot.** The per-frame Kong snapshot now records 5 and refuses the 6/7 transforms. Before,
+  a player mid-Rambi came back as Rambi on the next map, which was a latent bug that predates this
+  feature. The map-load restore now validates the snapshot: every entry must be playable on this
+  save, and Chunky and Krusha must not both appear. Otherwise it makes a fresh assignment.
+- **Detours.** Single-player detours (shops, bonus barrels, boss doors) run with one player, and
+  their overlays index Kong tables that have five entries. Krusha therefore enters them as Chunky,
+  and the snapshot gives him back on return.
+- **Colours and pause.** The colour applier `8068A508` has a row for actor 7, so Krusha gets his own
+  colour slot. The co-op pause panel shows his name with Chunky's record.
+- **Telemetry.** `KONG_ALIAS` also flags Chunky and Krusha in play together.
+
+### The 6th Tag Barrel slot
+
+- **Where slot 5 lives.** The barrel's data (YaaD) has no spare field:
+  - `unk8`-`unk18` hold the five slot actors, `unk1C` holds the spotlight, and the struct ends at
+    0x40.
+  - Every slot consumer computes `YaaD + 8 + 4*i`, so slot 5 already lands on `+0x1C`.
+  - Krusha's slot actor is stored there. The spotlight moves to a host registry keyed by the barrel
+    (`ss_tbspot_put` / `get` / `take`), and the selection hook at `0x80683960` deletes it from
+    there.
+- **Spawn** (`80682E38`). Once Krusha is unlocked (`ss_tb_six_slots`), the slot loop runs to 6.
+  Slot 5 is model 0xDB / actor 7, with the locked texture when closed. Before the unlock, the barrel
+  is exactly vanilla.
+- **Ring** (`80682AB4`). Six slots, spaced 4096/6 apart instead of 4096/5.
+- **Entry** (`806833DC`). The vanilla search for the occupant's slot has no bound, and for actor 7
+  it would run off the five-entry table. A Krusha occupant now starts on slot 5.
+- **Selection** (`806836D0`). The cursor wraps at 6, and slot 5 has its own music.
+- **Name** (`80683A80` patch). `D_8074E85C` has five entries, so slot 5 returns `"KRUSHA"`.
+- **Locks.**
+  - Krusha's slot is open when the occupant already is Krusha, or when Krusha is unlocked and no
+    other player is Chunky or Krusha (`ss_krusha_slot_open`).
+  - Chunky's slot also locks while someone else is Krusha (`ss_chunky_slot_open`). It is always open
+    to an occupant who already is Chunky.
+  - The locks are decided at spawn and asked again on every selection tick (`806836D0`
+    `0x80683750`). Chunky's slot is re-asked in every co-op barrel, including a 5-slot one that
+    opened before the unlock. A slot that closes while the barrel is open, because another player
+    just took Chunky or Krusha in a second barrel, is then skipped like a vanilla locked slot. Its
+    model still shows it as open. Landing on it briefly highlights it and shows its name before the
+    cursor moves on (cosmetic).
+  - A hook cannot call `isFlagSet`, so the mod publishes the unlock once a frame through
+    `recomp_ss_set_krusha_unlocked`. The host defaults to "locked".
+- **No face on the barrel's exterior.** `8068408C` draws five icons, and the barrel model has no
+  Krusha texture.
+
+### Dropped from the spec
+
+- **Banana probe on record 5 (M7).** The plan was to sum record 5 and expect 0. The mirror now keeps
+  record 5 equal to record 4 by design, so that probe would always fire. `ss_banana_probe` still
+  sums Kongs 0-4.
+
+### Review fixes (2026-11-28)
+
+Six slice reviewers, with skeptics on the high-severity findings, read the code against
+RecompiledFuncs. They raised 13 findings, all traced to real code:
+
+| Finding | Fix |
+|---|---|
+| **Softlock** (critical, confirmed). If another player was Krusha, a Chunky occupant's own starting slot spawned locked. On a barrel that had never turned, the stored direction is 0, so the cursor could not leave it | `ss_chunky_slot_open` always opens an occupant's own slot, as `ss_krusha_slot_open` already did |
+| **No B move for Krusha as player 2-4** (high, confirmed). Pre-existing for Diddy, Lanky and Chunky too | The per-player record copy (§6) |
+| **Exclusivity only at spawn** (two reviewers). Two players in two barrels could take Chunky + Krusha, or two Krushas | A hook at `806836D0` `0x80683750` re-asks the lock on every selection tick, so a slot that closes behaves exactly like a vanilla locked slot |
+| **A 6-slot ring before Krusha was unlocked**, with a 6th slot wearing Chunky's locked face | `ss_tb_six_slots`: 6 slots only once Krusha is unlocked; until then the barrel is vanilla |
+| **Troff 'n' Scoff one feed short for Krusha**, which could leave the boss door shut | `806BE09C` hook: his feed goes into Chunky's record, where the sum looks |
+| **A live barrel's registry entry could be evicted** | Least-recently-put eviction. Only a map load strands an entry, so a stale entry is always older than a live one |
+| **Hunky Krusha didn't pass big-Chunky objects** | `806D0964` hook |
+| **Prop condition 0x38** ("is a Kong") failed for Krusha | `8063EB3C` hook |
+| **Krusha's triangle played Guitar Gazump** | `806D9940` hook |
+| **Duplicate `806769A8` hook**, and a wrong caller list in a comment | Removed and corrected |
+| **Condition 0x19 tests player 1** | Left as a documented limitation. Every Kong already has this player-1 bias; fixing it needs the script's acting player, which the condition does not carry |
+
+A second pass over these fixes (same date) found two more bugs:
+
+- **The re-check skipped Chunky's slot in a barrel opened before the 15th fairy.** It is now
+  re-asked in every co-op barrel.
+- **A pre-existing Tag Barrel bug (from 2026-10-26).** The barrel's player-context restore at
+  `806836D0` `0x80683A6C` was skipped on five of its exits, which branch to `L_80683A70` with the
+  `lw $ra` hoisted into their delay slot. On most selection ticks, `gCurrentPlayer` and
+  `cc_player_index` therefore stayed on the occupant for the rest of the frame's actor pass. A copy
+  of the restore now sits at `0x80683A70`.
+
+---
+
+## 8. Splitscreen visuals and a co-op research pass (2026-11-28, awaiting play-test)
+
+Prompted by the user's report: other players' screens *sometimes* lost widescreen, and there was
+"other image artifacting". Four auditors read the render path against RT64's source, and a fifth
+compared other ports' co-op designs. Scratchpad: `insights/result.json`, `insights/p24/`.
+
+### How RT64 decides what is "wide"
+
+Every widescreen bug here comes from one of these rules:
+
+- **Viewports.** A viewport is widened only if it spans the framebuffer's full width, or carries
+  `G_EX_ORIGIN_TILED` (README base change #7).
+  - RT64 latches the alignment when `gSPViewport` is issued, and the latch is global
+    (`rt64_rsp.cpp:898-914`, `1171-1175`).
+  - Any helper that resets it to NONE (`popHUD`, `ss_hud_anchor_end`) leaves the next viewport load
+    un-widened.
+- **Rectangles.** Fill and texture rectangles never consult the viewport. Unless a rectangle spans
+  the frame or carries a rectangle alignment (`gEXSetRectAlign`, `ss_hud_anchor_span`), RT64 maps it
+  into the 4:3 band of its region (`rt64_framebuffer_renderer.cpp:1542-1554`). A FILL rectangle also
+  ignores the scissor (`:599-613`).
+- **Clipping.** Each triangle is clipped to the current viewport (`:1683-1688`). A tile drawn
+  through another tile's viewport therefore disappears.
+- **Interpolation.** Matrix groups are paired across frames by ID. An ID that several viewports
+  reuse in one frame, or that shifts between frames, smears.
+- **Contrast with Fast3D.** libultraship/Fast3D ports (SpaghettiKart) map every viewport linearly
+  and aspect-correct every vertex, so their splitscreen widens for free. On RT64, every
+  screen-space draw in a tile needs its own treatment.
+
+### Fixed
+
+| Symptom | Cause | Fix |
+|---|---|---|
+| Players 2-4 lose their world (sky only), only while the sun/moon is in player 1's view (Fungi, Castle, Army Dillo, Puftoss) | The sun sprite `80705F5C` loads player 1's viewport (`806FEDB0(dl, 0)`) in every tile's sky pass, and nothing restored it | The sun is drawn in player 1's tile only. `8062C29C` re-asserts the tile's TILED viewport and scissor after the sky pass |
+| A whole tile, or all but the last, goes black while player 1 stands in an interior chunk (Japes 8/9/12/16, Aztec, Fungi 12-17, Japes Mountain, Training Grounds) | The sky manager `80707980` picked sky vs. interior from player 1's chunk, and the interior fill `8070770C` cleared the whole window and left player 1's scissor | Each tile chooses from its own camera chunk. The interior backdrop is per tile. Likely the playbook's "half screen black", and part of "Japes tunnel dark" |
+| Stale, smeared strips at the edges of 3P bottom and 4P tiles (voids, sky-less interiors, minigames, the Tag Barrel) | Every backdrop is a FILL rectangle in 4:3 tile coordinates, mapped into the 4:3 band | Black widened pre-fill for every tile (`ss_barrel_backdrop`), not only a barrel occupant's. Closes the open "Tag Barrel occupant not widened" item: its numbers match the band exactly |
+| Everyone else's sky turns black while one player is in a Tag Barrel | The sky pass read the live `global_properties_bitfield`, which the barrel clears | The sky pass gets the same per-viewport flags as the map draw |
+| Scope, camera frame and shutter squeezed into the centre of a half-width tile | `806FEDB0` loads the tile viewport after the loop, with alignment NONE | `806FEDB0` patch: TILED in Adventure splitscreen |
+| Underwater tint only in the tile's centre band | An unaligned rectangle | Anchored across the widened tile |
+| An actor that warps or swaps model smears for a frame on players 2-4's screens (high framerate) | Interpolation lockdowns counted per draw, so they ran out in viewport 0 or 1 | Counted per frame in Adventure splitscreen |
+| Waterfalls and pools jump on other screens as player 1 pans (high framerate) | Fluid tags were positional among the fluids drawn so far | A stable tag per fluid node |
+| Sprites and particles vanish from every screen while player 1 is in control state 0x67 or 0x83 | The per-viewport sprite draw tested `gPlayerPointer` | Tests the viewport's own player |
+
+### Players 2-4 versus player 1, fixed
+
+- **Size-filtered walls** (`80672CBC` patch). The walls test the colliding Kong's size, not player
+  1's. Tiny as player 2-4 could not use Mini Monkey passages, a big player 1 let a normal Tiny
+  through, and a Hunky Chunky as player 2-4 walked through the walls that stop big Chunky. Those
+  walls now stop a Hunky Krusha too.
+- **Spawner enemies** (`80727958` patch). Each enemy is retargeted to the active player nearest to
+  it, inside vanilla's ~1000-unit gate. Before, whenever player 1 was hit, every enemy turned toward
+  the last player for ~100 frames, and knocked-out or paused players stayed targets. A first version
+  measured from the spawner controller and gave every enemy the same target; the fix review caught
+  that before any play-test.
+- **Enemies flee Hunky Chunky** in co-op (`8072C670` hooks). The test was gated on 1 player and
+  read player 1's size. Krusha counts as Chunky here too.
+- **`ss_nearest_player` skips frozen players** (knocked out or personally paused), falling back to
+  the plain nearest. This is sm64coopdx's nearest-active versus nearest-possible distinction.
+  - Proximity-triggered NPCs (B. Locker, the Rareware-room NPC, the mermaid) and the explosion
+    rumble use `ss_nearest_player_any`, which is distance only.
+  - With the active-preferring rule, pausing beside B. Locker replayed his cutscene, and an
+    explosion could buzz a far player's pad.
+
+### Still open, ranked
+
+Players 2-4:
+
+1. **Zone actions** (`8068AD7C` patch, still vanilla outside voids and K. Lumsy). Rambi/Enguarde
+   and ability revert zones (0xA, 0x1A) flag player 1. Gravity and slide zones (0x11-0x13) write the
+   last-ticked player. A player 2 on Rambi can leave Rambi's area still transformed.
+2. **Prop condition 0x06 helpers** read player 1: facing-the-object (`8064BBD8`) and which side
+   (`8064F210`). The boss-Kong check (`8064EB9C`) was fixed on 2026-12-08 (any player).
+3. **World screen shake and rumble** reach only player 1: Kaboom/Klobber blasts, stalactites,
+   cannonballs and prop-script quakes (`D_807F5D10` is player 1's camera).
+4. **A carried object** (keg, barrel, vase) survives a sub-area transition only in player 1's hands
+   (`805FF9AC`).
+5. **Low:**
+   - the prop-hit guard and instrument cooldown are charged to player 1;
+   - camera adjustment is skipped while player 1 is giant;
+   - three cosmetic player-1 reads.
+
+Visual:
+
+1. **Overlay drain.** An overlay that loads a tile viewport (`806FEDB0`) leaves it loaded for every
+   later overlay that frame. Wrap each drained entry in viewport and scissor push/pop.
+2. **Screen-space sprites** (`ALIGN_ON_SCREEN`) inside a tile pass reload the full-screen viewport
+   and leave it.
+3. **Fade rectangle.** The per-tile fade rectangle in `8062BF24` (a dying or fading player) darkens
+   only the 4:3 band.
+4. **Fairy photo.** It samples the centre of the whole framebuffer, floats in front of player 1's
+   camera, and reports in player 1's tile.
+5. **Minor:**
+   - players 2-4 see no sun or moon (a per-player sun needs `80705F5C`'s hard-coded player 0
+     changed);
+   - colour backdrops (Barrel Blast, Bloopers) get black margins;
+   - the camera projection's matrix group is not per viewport (a hitch above 60 Hz);
+   - the Galleon underwater overlay is keyed on player 1's chunk.
+
+### From other projects
+
+- **sm64coopdx** (SM64 online co-op):
+  - It separates "nearest player" from "nearest player who can interact" (adopted above).
+  - It gives every object an owning player, rather than reading player 1.
+  - It revives a fallen player near an active teammate ("bubble"), a candidate model for co-op
+    death.
+- **Ship of Harkinian's Anchor** is online co-op with puppet players and item/flag sync. Its lesson
+  matches §6: decide per field what is shared and what is per player, and audit every reader. The
+  per-player record copy is that audit's result for progress.
+- **jessetbh's AKI recomps** run the same stack but are shared-screen 4P, one camera, so they are
+  not a splitscreen or widescreen reference. Rumble there is player-1-only; DK64's is already per
+  port (`code_131B0.c:83-121`).
+
 ---
 
 ## Frame order — matters more than it looks
@@ -258,6 +831,8 @@ Confirmed by the user playing the game unless noted.
 | Player 2 analog camera | Uses `CaaD->unkFB`, not `cc_player_index` |
 | Adventure pause menu | Save / Exit Level / Quit |
 | Bananaport for players 2-4 | User-confirmed 2026-10-26. `us.toml` hook on 0x49: warp goes to the player standing on the pad whose script WRITES the emitter's state (`via=2`) - see §3 |
+| Bananaport dead while another Kong waits on the far pad, or shares the near one | Fixed 2026-12-18, autotest only (`coop_bananaport_stacked`/`_shared` PASS 1P-4P; `_stacked` FAILed 2P before). `8063EA14` entry hook lets an armed pad still arm its partner; the routing hook prefers the linked pad and hands a type-5 warp to every Kong on it - see §3. **Resolved** (user, 2026-12-18), on the autotest evidence; no manual play-test yet |
+| Troff 'n' Scoff feeding pad dead for players 2-4 | Fixed 2026-12-18, autotest only: `coop_scoff_feed` and `coop_scoff_feed_crowd` PASS 1P-4P; `_crowd` FAILed 2P before. Three causes, see §5: the pad's banana test asked the wrong player (fixed 2026-11-01), Scoff's feeder was whoever stood nearest him, and the feeding pose went to player 1. **Awaiting play-test** |
 | Controller add/remove | Detect at startup; manual reassignment sticks |
 
 ### Open
@@ -266,14 +841,14 @@ Confirmed by the user playing the game unless noted.
 |---|---|
 
 | Tag Barrel: occupant's 3D scene not widened (quarter screens) | User screenshot 2026-11-01, player 2 in the barrel: the spotlight, Kongs and black backdrop fill exactly the 4:3 mapping of the tile (x~195-792 px), and the strip outside it shows stale picture. So the occupant's tile pass is drawn as an un-widened viewport while the barrel runs, though `8062C29C` marks it `G_EX_ORIGIN_TILED`. Not diagnosed. Candidates: a viewport re-issued during the barrel without the alignment, or RT64 refusing to widen that framebuffer pair (`adjustRatio` needs a 4:3 pair scissor). The overlay's text (screen-space rectangles) was centred on the whole window; the overlay now lays out into a box-sized screen with one offset for rects and geometry (`ss_barrel_overlay`). **Text fix awaiting play-test** |
-| Players 2-4's bananas, coins and golden bananas not saved | Found 2026-11-01. The HUD counters (items 0/1/7/8) point at `D_807FC950[p]` (`hud.c:161-162`), so pickups by player p went into an unsaved record while the collected flag was set. `us.toml` hook at the end of `806F833C` repoints them at record 0; the `changeCollectableCount` patch reads record 0 for the medal threshold. Log: `ev=bananas` (rec1-3 should stay 0). **Awaiting play-test** |
-| Troff 'n' Scoff / hippo pad dead | See §5 for the full account. Not fixed: player 1 (DK, with Japes bananas) locked to the feeding pad on map 42 and nothing was fed, so the break is upstream of the hippo's feeding code (the 806BE09C hooks). `ev=hippo` (entry hook) now logs each tick's message queue, chosen player, banana count and state |
+| Players 2-4's bananas, coins and golden bananas not saved | Found 2026-11-01. The HUD counters (items 0/1/7/8) point at `D_807FC950[p]` (`hud.c:161-162`), so pickups by player p went into an unsaved record while the collected flag was set. `us.toml` hook at the end of `806F833C` repoints them at record 0; the `changeCollectableCount` patch reads record 0 for the medal threshold. Log: `ev=bananas`. Since 2026-11-28 records 1-3 are a per-frame copy of record 0 (§6 "Per-player progress records"), so rec1-3 now trail rec0 by a frame instead of staying 0; a pickup landing in records 1-3 shows as `ev=recleak`. **Awaiting play-test** |
 | Japes tunnel goes dark for the player inside | See §5 for the full account. Not fixed. Not lighting fades: the tunnel chunk is built dark (fixed 0.298, set at map load) and no lighting trigger fired. `ev=chunkdraw` now also logs `camlight`/`dark`/`lights` per viewport |
 | Floating distance-rendered objects | Five hypotheses eliminated — see the playbook |
 | Water/waterfalls change with player 1's view | Root cause found 2026-10-26: shared segment-2 camera block (§4). Earlier notes: user, 2026-10-26: "player 1 pans left -> waterfall/effects move RIGHT on player 2's screen; never the reverse". That is the screen-space weather/spray layer (drift = player 1's yaw delta), NOT the fluid scissor - the scissor fix shipped and changed nothing visible. Layer now clipped to player 1's viewport (`weatherClipToPlayer1`, patches_ui.c), **awaiting play-test** |
 | Funky's/Cranky's shows the wrong Kong; any detour (Beaver Brawl) starts as player 1 | 2026-11-01: `8072EA90` patched (mod) to record the player inside a zone that fires; `805FF5A0` resolves the entering player trig > self > door (shops) > nearest-to-requester, for EVERY single-player detour, and the detour map spawns as that Kong. Log: `ev=detour how=...`. **Awaiting play-test** |
 | Bottom tiles not widescreen | RT64 only widens full-width viewports. 2026-11-01: `G_EX_ORIGIN_TILED` (README base change 7) set per tile in `8062C29C`; HUD anchored per edge (`ss_hud_anchor`). **Awaiting play-test** |
-| Minigames for all players | Requested 2026-11-01: every player joins any minigame/arena/race one of them starts; the best score counts, with ties going to the starter; an arena is won if anyone survives. **Battle arenas, 2026-11-01:** whitelisted (mod), so everyone goes in. A death on a minigame map (`D_807FBB64 & 0x400`) knocks the player out (black tile, frozen) while anyone is still in; the last one out runs the vanilla failure exit (`ss_coop_death`, patched `80712830`; `ev=knockout`). Play-test: worked for players 2-3. Player 1's fall ended the arena because the controller `func_bonus_80024E38` tests `gPlayerPointer` itself (`code_0.c:478`); a `us.toml` hook at `0x80025044` now defers to player 1's own knockout while others are in. **Awaiting play-test.** Bonus barrels and races still to do |
+| Minigames for all players | Requested 2026-11-01: every player joins any minigame/arena/race one of them starts; the best score counts, with ties going to the starter; an arena is won if anyone survives. **Battle arenas, 2026-11-01:** whitelisted (mod), so everyone goes in. A death on a minigame map (`D_807FBB64 & 0x400`) knocks the player out (black tile, frozen) while anyone is still in; the last one out runs the vanilla failure exit (`ss_coop_death`, patched `80712830`; `ev=knockout`). Play-test: worked for players 2-3. Player 1's fall ended the arena because the controller `func_bonus_80024E38` tests `gPlayerPointer` itself (`code_0.c:478`); a `us.toml` hook at `0x80025044` now defers to player 1's own knockout while others are in. **Awaiting play-test.** **Bonus minigames, 2026-12-08**, two tiers. *Simultaneous* (mod whitelist): Mad Maze Maul, Stealthy Snoop, Stash Snatch, Splish-Splash Salvage and Speedy Swing Sortie, everyone as their own Kong. Their goals are already team totals: `enemies_killed`, and the minigame coin counter that every HUD points at (`D_80750AC4`, `hud.c` item 0xB). Exits are triggers, which fire for any player. The generic controller `func_bonus_80024158` tested only player 1 for failure (below y=0, caught `0x73`, type-3 crash `0x31`). A `us.toml` hook at `0x80024B20` (its `case 0`) runs `ss_minigame_coop_tick` on every player: a player is knocked out while others are in, and the last one out fails the game (`ev=knockout why=fell|caught|crashed`). *Relay* (`ss_relay_*`, patches_ui.c): the one-player games (crosshair games, Batty Barrel Bandit, Kremling Kosh, Beaver Bother, Minecart Mayhem) stay single-player detours. A failed attempt, or a death, reloads the game for the next co-op player who hasn't played; anyone's win ends it. The outcome comes from entry hooks on `800264E0`/`800265C0`, and the reload from patched `805FF898` and `80712830` (`ev=relay start|next|done`). The way back survives a reload, because `805FFEF8(current_map)` frees only records returning to the map being loaded. Input in a detour is the host's merge mode, so the next player just uses their pad. **Awaiting play-test.** Every relay attempt plays as the starter's Kong, because reward bananas are tagged to one Kong (see the races row). Races, minecart rides and the Helm K. Rool barrels are still single player |
+| Races and minecart rides (research 2026-12-08) | **Decided: they stay single-player detours.** Running everyone at once is not viable: with 2+ players no AI racer spawns (`code_7BD0.c:907`, `code_6650.c:137`, `code_52B0.c:108`), and the race controller `func_race_8002D778` goes to a state with no case, so the finish soft-locks (0x8002D8E8-0x8002D910). Only player 0 is frozen at the end, player 0's coins decide the result, and the minecart is bound to `character_change_array[0]`. **Exits, all eight maps:** a loss calls `806ACC00(1)` (`code_ACDC0.c:720`, 25 instr), which spawns vanilla's Try Again dialog (`806ACCE8`: A = `805FF378(current_map,0)`, B = `805FF544`). A win calls `805FF544` (`code_3C10.c:415`), which goes to the container map in `D_807447A0`. Per-family deciders: beetle `func_race_80024634`; Factory car 0x800289F0-0x80028A14; Castle car `func_race_8002B76C`/`8002E8EC`; seal `func_race_8002A0AC`; minecarts `806C4414` (`done/code_C8C10.c:194`). Reward bananas are tagged to one Kong (`code_135D30.c:43,56,103`), so a different Kong must never play a race. Detours merge every controller into player 0, so the Try Again dialog already lets the next player take over. End-to-end co-op verification for Diddy's minecart and Tiny's beetle race is in progress |
 | Co-op health 10 hits per melon | `8070943C` (segments per melon) returns Kong Battle's 10 with 2+ players. It now returns 4 in Adventure splitscreen: 1 melon = 4 hits = 2 pips, as in single player (patches_ui.c). **Awaiting play-test** |
 | Tag Barrel wrong-slot swap | Cause found 2026-10-26: selection `806836D0` changes the Kong of `gCurrentPlayer`/`cc_player_index`, stale in actor context (= last player ticked). The `[kongswap]` probe DID fire: always slot 1, `cc_player_index=1`. Fixed by `us.toml` hooks that run `8067B100` on the barrel occupant for the duration of `806836D0` and restore after; input and `unk2E2` re-indexed. Cutscene scoped to the occupant's camera (playCutscene + 8061DBD4 wrapper, patches_interpolation.c; the wrapper must also swap `D_807476FC` back to the map camera data or `8061F53C` crashes). **User-confirmed 2026-10-26** |
 | Tag Barrel stuck (3P, 2026-11-01) | Cause: cutscene end sets letterbox fade `D_8076A0B3 = 0xFF`; only the 1P letterbox draw decays it, so in splitscreen `805FCA64` (getCutsceneBarState) stays false and `806836D0` never takes input. Ten callers gate on that predicate (health handling included). Decayed in the `805FD088` patch (patches_ui.c). Log: `ev=lbdecay`. **Awaiting play-test** |
@@ -287,14 +862,16 @@ Confirmed by the user playing the game unless noted.
 | No gun (or oranges) in Adventure co-op | Cause (2026-11-01): `80714608(0)` is Kong Battle's "no-weapons match" test (`np >= 2 && D_807552E4.unk0 == 0`). The settings block is never written in Adventure, so it read 0, and 19 weapon and pickup sites behaved as a melee match. Patched to return false in Adventure splitscreen (patches_ui.c). **Awaiting play-test** |
 | Personal pause / leaving a session | 2026-11-01. Start (`806E6234` patch) opens a per-viewport menu (Resume / Game Totals / Save Game / Leave Game) and freezes only that player through `PaaD->unk1F4 & 0x20` (patches_ui.c `ss_pause_*`). Leave benches the controller in the host (README base change 8), and reloading the map drops the player; the mod compacts Kongs and positions (`ev=leave`). **Awaiting play-test** |
 | Co-op death / revive | 2026-11-01. Every co-op death ran **Kong Battle code**: overlay calls compile as direct calls (`func_multiplayer_80026D40` respawn at the exit farthest from others, `80026B0C` scoring, `80026E20` hit tally, `800268C0` writing overlay data, gated on the `0x04000000` bit the mod sets). Those four are patched (patches_ui.c). Adventure death now respawns the player at the last Tag Barrel they left, else where they arrived (`ss_coop_respawn`, `ev=respawn`). **Awaiting play-test** |
+| Players 2-4 had no Chimpy Charge, Lanky B move or Primate Punch; their rainbow coins were lost | 2026-11-28, see §6 "Per-player progress records". Records 1-3 are now a per-frame copy of record 0 (`ss_coop_progress_share`), and the rainbow coin writes record 0. Log: `ev=recleak` must never appear (`ss_logcheck.py` fails on it); `ev=recshare` proves the copy ran. **Awaiting play-test** |
+| Co-op boss fights | 2026-12-08, the user's 2026-11-28 spec: one shared fight. **(1) Door:** `8064EB9C` (condition 0x06) is patched to be TRUE when ANY player is the boss Kong (Krusha counts as Chunky). Before, only player 1's Kong counted. **(2) Entry:** the seven level-boss maps (`map_is_coop_boss`; not the spider, which is already eligible; not K. Rool) stay off the eligible list, so `805FF5A0` still saves positions and captures who entered. It also captures the boss Kong from `D_807446F0` (the door's own table). `splitscreen_decide_player_count` then runs the map multiplayer, with everyone as that Kong (`ev=bossentry`). **(3) Return:** the Kong snapshot is frozen and the pending positions are kept while on a boss map, so a lost fight puts everyone back in Troff 'n' Scoff as before. **(4) Flags:** boss maps are in the flag-block cache, or the key would go to the throwaway block. **(5) Death:** the `80712830` boss branch knocks the player out while others fight (`ss_coop_boss_knockout`, `ev=knockout why=boss`); the last one out takes the vanilla exit. Falls stay respawns. **(6) Per-boss player 1 (audit 2026-12-09, `gPlayerPointer` counts in `src/boss/`):** Army Dillo 0 and the spider 0: no player-1 reads. Dogadon 3: only the arena clamp (`Dogadon.c:190`), so players 2-4 are not held in bounds. Pufftoss 8: aim and the intro/outro animations, not the hit. **Mad Jack 17: the hit itself** (`locked_to_pad` at `0x80034C28`, control state 0x33), and the switches light around player 1's square (`800330D0`). Only player 1 could damage him, and nobody could once player 1 was knocked out. **Fixed:** `us.toml` "Co-op boss fights" brackets his update with `ss_as_player1_begin`/`end` (flag 1). The target is an active player on a switch pad, else the latched target (slot 54), else the nearest active player. **King Kut Out 21: unresolved.** His controller `80031AA0` moves player 1 onto him, changes player 1's Kong per round (`806C8E58`/`806F09F0`), and scores the hit on player 1's control state 0x45 (`KutOut.c:233`). A swap there could strand a player mid-sequence, so it waits for a play-test. Still unknown: intro cutscenes and fixed cameras. **Awaiting play-test** |
+| Player 1 loses a health segment on co-op arrival | Found by the first automated play-test, 2026-12-13. **Fixed 2026-12-14, verified by autotest.** Not the arrival itself: Kong Battle's Kong-vs-Kong combat. Everyone lands on one point (`splitscreen_share_arrival_point`), and on the first tick player 2's hitbox overlaps player 1 with hit kind 5. `8067A1DC` then queues collision type 8 on player 1 with Diddy as the source, `806794EC` passes it to `80679DC4`, that calls setAction(0x2E), and `806EE7F4` -> `806EEAF8(1)` takes a segment and knocks player 1 back (cs 0x31). Traced with throwaway probes on `setAction`, its call sites and the collision queue, because N64Recomp does not set `$ra`. Fix: in Adventure co-op `80679DC4` returns at entry when both victim and source are player actors (`ss_drop_player_hit`, us.toml "Players cannot hurt each other"); each drop logs `ev=pvp_drop`. Kong Battle keeps vanilla PvP. `coop_arrival_health` now PASSes in 1P-4P, with one drop per pair of Kongs (2P 1, 3P 3, 4P 6), so before the fix every player but the last lost a segment. **Still open, same class:** a co-op player's orange grenade hurts the other players (`code_A2F10.c`, about line 286: setAction straight from the explosion, sparing only the thrower) |
+| Krusha as a co-op player | 2026-11-27, see §7. Krusha is Chunky's double: Chunky's record, moves and content, and never in play with Chunky. He unlocks at 15 fairies and adds a player while Chunky is locked; once Chunky is free he is a 6th Tag Barrel slot. 43 `us.toml` hooks, the `806F1250`/`806F12FC`/`80683A80` patches, and the progress mirror (`ss_krusha_progress_mirror`). Log: `KONG_ALIAS` must never fire for Chunky + Krusha. **Awaiting play-test** |
 | Squawks/Poly text bubble unreadable | Bubble is a 1P box clamped to `character_change_array[0].unk270` (`806A4DDC`). 2026-10-29: full-screen dialogue - while a bubble is queued (and for the rest of that cutscene) player 1's viewport becomes the union of all viewports and `D_80750AB4` is 1 for the viewport loop only (`ss_fs_*`, patches_ui.c). Log: `ev=dialogfs`. **Awaiting play-test** |
 | No life/item counts in Adventure splitscreen | `806FAB20` and `806F8BC4` are no-ops in multiplayer; Monkey Smash's HUD lives in the multiplayer overlay. 2026-10-29: `ss_adventure_hud` (patches_ui.c) draws Monkey Smash's layout per viewport - health pips, ammo, oranges. Log: `ev=advhud`. **Awaiting play-test** |
 
 ### Deferred by design
 
-- **Boss battles.** Intended: all players spawn as the required Kong, each plays their own instance,
-  first to win flips the flag. Feasibility of separate instances in one loaded map is unconfirmed; a
-  shared fight may be the honest alternative.
+- **Boss battles.** No longer deferred. See the "Co-op boss fights" row under Open.
 - **Sub-area transitions.** A genuine engine conflict, not a bug: DK64 sub-areas are *full separate
   maps*, and there is exactly one `current_map`, one actor world, one `exit_array`. "Only one area
   loaded at a time" and "players move between sub-areas independently" cannot both hold. Options:
@@ -332,3 +909,6 @@ cycle — it has pads on the type-9 path.
 - the `recomp_puts` tee in `src/game/recomp_api.cpp`
 - the crash recorder `dk64_crash_veh` in `src/main/main.cpp` (and optionally `/MAP` in `CMakeLists.txt`)
 - remaining ad-hoc `[probe]` / `[padc]` / `[retgt]` blocks in `splitscreen_main.c`
+- automated play-testing (`src/game/autotest.cpp`, `mods/.../src/ss_autotest.c`, README base
+  change 11): inert unless `DK64_AUTOTEST` is set, so it can ship, but it is a development tool.
+  Decide before release. The `APP_FOLDER_PATH` and `DK64_CRASH_LOG` overrides are harmless to keep.

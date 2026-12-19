@@ -17,11 +17,16 @@ extern PlayerProgress D_global_asm_807FC950[4];
 extern Maps current_map;
 extern u8 is_cutscene_active;
 extern u8 is_autowalking;
+extern u8 game_mode_copy;               /* 0x80755314: the game mode in effect (enum GameModes) */
 extern u32 global_properties_bitfield;
 
 RECOMP_IMPORT("*", s32 recomp_get_effective_player_count(void));
 
 #define SS_MAX_PLAYERS 4
+/* PAD_SHARED: two players locked to one pad count only when further apart than this on x or z.
+ * Two Kongs stacked on a bananaport measured 0 apart (coop_bananaport_stacked, 2026-12-18); the
+ * autotest accepts an arrival within 60 of the pad centre, so 120 covers two such Kongs. */
+#define SS_PAD_SHARE_DIST 120
 
 /* The sampled state vector, one per player.
  *
@@ -68,6 +73,45 @@ static u16 s_still_frames[SS_MAX_PLAYERS];
 /* Frames each player's control_state_progress has been unchanged while sitting
  * in a non-zero control_state, for SS_INV_CS_STALL. */
 static u16 s_csp_frames[SS_MAX_PLAYERS];
+
+/* Control states a Kong legitimately sits in with frozen progress, for
+ * SS_INV_CS_STALL: 0x0C standing, 0x0D walking/running, 0x57/0x58 swimming
+ * (identified from the 2026-12-18 human session's state records). */
+static u8 ss_cs_is_resting(u8 cs) {
+    return cs == 0x0C || cs == 0x0D || cs == 0x57 || cs == 0x58;
+}
+
+typedef struct {
+    u16 button;
+    s8 stick_x;
+    s8 stick_y;
+    u8 errno_val;
+} SsTelPad;
+extern SsTelPad D_global_asm_807ECD10[];
+
+/* Is player i's stick outside the dead zone? The pad is the one the game binds to
+ * that player (CharacterChange.unk294, what 8067B100 hands the player code), or
+ * the poll's own array D_807ECD10[i] when that pointer is not set. 16 is the
+ * dead zone the input recorder uses too (recomp_api.cpp ss_record_inputs). The
+ * poll zeroes the stick during a cutscene, where STUCK is suppressed anyway. */
+static u8 ss_stick_deflected(u32 i) {
+    SsTelPad *pad = NULL;
+    s32 x, y;
+    if (character_change_array != NULL) {
+        u32 ptr = (u32)character_change_array[i].unk294;
+        if (ptr - 0x80000000u < 0x00800000u) {
+            pad = (SsTelPad *)ptr;
+        }
+    }
+    if (pad == NULL) {
+        pad = &D_global_asm_807ECD10[i];
+    }
+    x = pad->stick_x;
+    y = pad->stick_y;
+    if (x < 0) x = -x;
+    if (y < 0) y = -y;
+    return (x >= 16 || y >= 16);
+}
 
 /* Latches: bit (1 << player) set while invariant `id` is currently violated for
  * that player; slot 0 carries the session-wide invariants. Logging only on the
@@ -291,8 +335,17 @@ static void ss_check_invariants(void) {
      * COMMITTED value and never the source global, so this compares the two
      * ends of that pipeline directly. */
     host_np = recomp_get_effective_player_count();
+    /* Only while Adventure mode is IN EFFECT (2026-12-13). The logo, the DK Rap, the attract demo
+     * and the main menu are single player by design, so with 2+ controllers this fired at boot
+     * on every run (t=8 on map 40, t=696 on map 80 in the first automated runs) and "recovered"
+     * on arrival, so every co-op log reported a COUNT_HOST failure. Gating on game_mode was not
+     * enough: game_mode is the REQUESTED mode, and confirming a save file (807144B8) sets it to 6
+     * while the main menu (np=0) is still loaded, so it fired at t=728 on map 80 instead.
+     * game_mode_copy is the mode in effect; the map load copies it (code_114270.c:565). Kong
+     * Battle also runs in Adventure mode (code_117880.c:684-688), so it stays covered. */
     ss_inv(SS_INV_COUNT_HOST, 0xFF,
-           (u8)(host_np > 0 && host_np != (s32)cc_number_of_players),
+           (u8)(game_mode_copy == GAME_MODE_ADVENTURE && host_np > 0 &&
+                host_np != (s32)cc_number_of_players),
            (s32)cc_number_of_players, host_np);
 
     /* gPlayerPointer is written in exactly one place, under `if (i == 0)`, so it
@@ -346,7 +399,10 @@ static void ss_check_invariants(void) {
             s32 other = -1;
             if (s_adventure) {
                 for (j = 0; j < np; j++) {
-                    if (j != i && s_cur[j].valid && s_cur[j].kong == s_cur[i].kong) {
+                    /* Krusha (5) is Chunky's (4) double and never in play alongside him (2026-11-27). */
+                    if (j != i && s_cur[j].valid && (s_cur[j].kong == s_cur[i].kong
+                        || (s_cur[j].kong == 4 && s_cur[i].kong == 5)
+                        || (s_cur[j].kong == 5 && s_cur[i].kong == 4))) {
                         alias = 1;
                         other = (s32)j;
                         break;
@@ -357,15 +413,28 @@ static void ss_check_invariants(void) {
         }
 
         /* Two players engaged with the same pad id: the shared-pad class of
-         * bug, where one player's occupancy is consumed by another. */
+         * bug, where one player's occupancy is consumed by another.
+         *
+         * Only when they are apart (> SS_PAD_SHARE_DIST on x or z): two Kongs
+         * standing on one pad are both legitimately locked to it. Since the
+         * 2026-12-18 bananaport fix that is supported play - coop_bananaport_stacked
+         * lands player 2 on the pad player 1 waits on, and the unrestricted check
+         * failed that run (t=1200 m=34 a=1 b=19) with both Kongs at the pad's
+         * centre. A pad is a few dozen units across; a leaked lock puts one
+         * player wherever they really are. */
         {
             u8 shared = 0;
             s32 other = -1;
             if (s_cur[i].locked_to_pad != 0 && s_cur[i].pad_id >= 0) {
                 for (j = 0; j < np; j++) {
+                    s32 dx = s_cur[j].x - s_cur[i].x;
+                    s32 dz = s_cur[j].z - s_cur[i].z;
+                    if (dx < 0) dx = -dx;
+                    if (dz < 0) dz = -dz;
                     if (j != i && s_cur[j].valid &&
                         s_cur[j].locked_to_pad != 0 &&
-                        s_cur[j].pad_id == s_cur[i].pad_id) {
+                        s_cur[j].pad_id == s_cur[i].pad_id &&
+                        (dx > SS_PAD_SHARE_DIST || dz > SS_PAD_SHARE_DIST)) {
                         shared = 1;
                         other = (s32)j;
                         break;
@@ -382,8 +451,13 @@ static void ss_check_invariants(void) {
                (s32)s_cur[0].melons, (s32)s_cur[i].melons);
 
         /* Wedged player, measured across sweeps and suppressed during
-         * cutscenes, where standing still is correct. */
-        if (s_cur[i].qx == s_sweep[i].qx && s_cur[i].qy == s_sweep[i].qy &&
+         * cutscenes, where standing still is correct. Only a Kong whose stick
+         * asks it to move counts (2026-12-18): before, a Kong left standing on
+         * purpose tripped it - player 2 idling while coop_smoke drove player 1,
+         * and the user's own pause before the Army Dillo fight (656 still frames,
+         * no cutscene flag) - so STUCK meant "nobody touched the pad". */
+        if (ss_stick_deflected(i) &&
+            s_cur[i].qx == s_sweep[i].qx && s_cur[i].qy == s_sweep[i].qy &&
             s_cur[i].qz == s_sweep[i].qz) {
             if (s_still_frames[i] < 0xFFF0) {
                 s_still_frames[i] = (u16)(s_still_frames[i] + SS_INV_PERIOD);
@@ -398,8 +472,14 @@ static void ss_check_invariants(void) {
         /* Frozen control-state progress. control_state_progress is how the game
          * advances a multi-step action (entering a barrel, a warp, a shop), so a
          * player parked in a non-zero control_state whose progress never
-         * advances is stuck mid-action - the Tag Barrel symptom. */
-        if (s_cur[i].control_state != 0 &&
+         * advances is stuck mid-action - the Tag Barrel symptom. The states a
+         * Kong rests in are left out (2026-12-18): they keep their progress for as
+         * long as the Kong stands, runs or swims, so they fired on every idle or
+         * steadily running Kong (an autotest's idle player 2 at cs 12, the user's
+         * run through Japes at cs 13 csp 1, t=7192). Read from a 1P session's
+         * state records: 0x0C standing, 0x0D walking/running, 0x57/0x58
+         * swimming. Barrels (0x42), warps (0x52) and the rest still count. */
+        if (s_cur[i].control_state != 0 && !ss_cs_is_resting(s_cur[i].control_state) &&
             s_cur[i].control_state == s_sweep[i].control_state &&
             s_cur[i].control_state_progress == s_sweep[i].control_state_progress) {
             if (s_csp_frames[i] < 0xFFF0) {

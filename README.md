@@ -104,6 +104,13 @@ capped at 4 (the engine's limit) and further capped by how many controllers are 
 | 3 | 3 players |
 | 4+ | 4 players |
 
+**Krusha** joins once you have rescued 15 fairies, which is the reward that unlocks him in Kong
+Battle. He plays as Chunky's double: he shares Chunky's bananas, coins and moves, and opens
+Chunky's switches and doors. He is never in play at the same time as Chunky. While Chunky is still
+locked, Krusha adds a player (DK + Krusha = 2 players). Once Chunky is free, he becomes a 6th Tag
+Barrel choice instead. See
+[ARCHITECTURE.md §7](docs/splitscreen/ARCHITECTURE.md#7-krusha-as-a-playable-co-op-character-2026-11-27-awaiting-play-test).
+
 Almost all of the work lives in a self-contained mod, `mods/dk64_splitscreen_main_game`, which
 builds to a loadable `.nrm`. A small number of changes to the base engine were unavoidable, and
 those are documented in full below.
@@ -123,10 +130,21 @@ those are documented in full below.
   All four were fixed after the first playable build — the last three turned out to be a single
   root cause, documented below.
 * Kong Battle character select gives each controller its own cursor and its own Kong.
+* Co-op progress saves. Every player shares player 1's inventory (bananas, coins, moves), and the
+  pause menu's Save Game writes it to the save file.
+* Entering an area takes every player along, and everyone arrives at the same point.
+* Bananaports work for every player, including two Kongs on one pair of pads, and so does the
+  Troff 'n' Scoff feeding pad. The two-Kong bananaport case and Troff 'n' Scoff are verified by
+  automated play-tests only (2026-12-18).
 
-**Not working yet** — see [Known Issues and Remaining Work](#known-issues-and-remaining-work):
-co-op progress is not written to the save file, and collectable/HUD accounting is still per-player
-rather than shared. Shared level transitions and boss battles are designed but not implemented.
+**Implemented, awaiting a play-test:** co-op boss fights, minigames for all players, Krusha as a
+player, the per-viewport HUD and personal pause menu, co-op death and respawn, and many smaller
+fixes. The current list, with what each fix rests on, is the
+[subsystem status table](docs/splitscreen/ARCHITECTURE.md#subsystem-status).
+
+**Not working yet:** the Japes tunnel goes dark for the player inside it, some distance-rendered
+objects float, and races and minecart rides stay single-player by design. See
+[Known Issues and Remaining Work](#known-issues-and-remaining-work).
 
 ### Base Engine Changes Required
 
@@ -273,6 +291,29 @@ an absolute radius to decide "nobody is on the pad", and no single number was ri
 rejected a genuine hit at 151 units, and widening the radius risked stealing warps from pads a
 player merely walked past. Identity has no threshold to tune.
 
+**Two Kongs at one bananaport pair (2026-12-18).** A bananaport pair is a two-pad state machine
+written for one player: standing on pad A writes "armed" (20) into partner B's state every frame,
+and B mails the warp from its armed state. With a Kong waiting on B, B kept A armed, so A could
+never arm B for a second Kong on A, and that Kong's Z was an ordinary crouch. A second entry hook,
+on the condition evaluator `func_global_asm_8063EA14`, lets the arming block run while its own pad
+is armed. It recognises that block by its "write 20 into the partner" execution, so no other script
+is touched. The routing hook above now prefers the player on the linked pad over one standing on
+the emitter. It also hands a bananaport warp (message type 5) to every player in that top tier
+through a second call to `func_global_asm_8067ABC0`: each actor drains its message queue every tick
+and reads it only on the Z press frame, so one recipient per frame left a second Kong on the same
+pad stranded. Both changes need `ss_adv_split`, so Kong Battle and single player are untouched.
+
+**Prop-script actions go to the player on the prop (2026-12-18).** Execution `0x19` is
+`setAction(args[0], NULL, 0)`, so its player index is 0, the same shape of bug as `0x49` above.
+On Troff 'n' Scoff's feeding pad it is the feeding pose, about 200 ticks without control. Player
+1 got it wherever they stood, while the player actually feeding never posed. The delay slot of
+the `jal` zeroes `$a2`, so the register can't be corrected at the call. Instead a marker hook on
+the `jal` (`0x8064108C`) records the script's prop id, and an entry hook on `setAction`
+re-addresses its player index to the player standing on that prop. The same change makes Scoff's
+feeder the player on the feeding pad, latched for the whole feed, rather than whoever stands
+nearest him: the feed amount and the Kong credited both come from that player, so a passer-by
+used to pay instead (ARCHITECTURE.md §5). Both changes need `ss_adv_split`.
+
 #### 6. Debug logging scaffolding (temporary — remove before release)
 
 **`lib/RecompFrontend/recompinput/src/input_state.cpp`** and
@@ -326,6 +367,82 @@ shift down with their own profiles), skipped by auto-assignment, and excluded fr
 player count. With one player left, the host normally switches to single-player mode, which merges
 every controller into player 1, the leaver's included. So once anyone has left, a lone player gets
 an ordinary one-slot assignment instead. Everything is cleared at the main menu.
+
+#### 9. Controllers in splitscreen behave like single player (input layer, 2026-11-25)
+
+**`lib/RecompFrontend/recompinput/src/players.cpp`** (`auto_assign_first_n_controllers`, new
+`refresh_assignment_in_place`), **`src/game/recomp_api.cpp`** (`recomp_get_gyro_deltas` now takes
+a player; new `recomp_splitscreen_refresh_controllers`, registered in `src/main/main.cpp`) and
+**`patches/input.h`**. These are three host-side differences from single player, found by the
+2026-11-24 sound/controls sweep:
+
+* **Keyboard.** Auto-assignment set every slot's keyboard profile to -1, so the keyboard stopped
+  working on splitscreen maps. Slot 0 now keeps the single-player keyboard profile, so the keyboard
+  drives player 1 as it does in single player. Unassigned slots get -1, so a key press can no
+  longer appear on an unused N64 port.
+* **Gyro.** The gyro bridge hardcoded controller 0 (it carried a `TODO`), so players 2-4 could not
+  gyro-aim, and player 1 tilting their pad turned whoever was in first person. A new export,
+  `recomp_get_gyro_deltas_for_player` (`patches/syms.ld` `0x8F00015C`), takes the aiming player's
+  port, like the right-stick bridge. The old `recomp_get_gyro_deltas` keeps its two-argument
+  signature, because it is a registered base export that other mods may import. The mouse belongs
+  to no controller, so in multiplayer it drives only the player on port 0, who also has the
+  keyboard (`func_global_asm_806EA628`, `patches/sound_options_patches.c`).
+* **A controller dropping mid-level.** The mod used to re-run auto-assignment for the pads left.
+  With one pad left that re-entered single-player merge mode, so one pad drove every Kong; with
+  3-4 players it shifted pads onto other players' Kongs. `refresh_assignment_in_place` keeps every
+  surviving pad on its own slot, leaves the dropped player's slot idle, and puts a reconnected pad
+  back in it.
+
+#### 10. Host helpers for the `us.toml` co-op hooks (2026-11-25 to 2026-11-27)
+
+**`src/game/recomp_api.cpp`**, and **`src/main/main.cpp`** for the one export. Most co-op fixes are
+`us.toml` hooks: C injected into a recompiled function at one instruction. A hook cannot keep state
+between calls, cannot share code with another hook, and cannot call into the mod. The logic that
+several hooks need therefore lives in the host as plain `extern "C"` functions, which the hooks
+call directly. Only `recomp_ss_set_krusha_unlocked` is a registered export (`REGISTER_FUNC`): the
+mod calls it.
+
+* **Making the right player "player 1"** for one object's update: `ss_as_player1_begin` /
+  `ss_as_player1_end`, with a leak unwind at the next frame (`ev=p1swapleak`).
+* **Choosing a player**: `ss_nearest_player`, `ss_players_near_mask`, `ss_nearest_camera`.
+* **Per-player pad edges**: `ss_pad_snapshot` and the `ss_pad_*` readers.
+* **Cutscene input scoping**: `ss_cs_input_flags`.
+* **Krusha as Chunky's double**:
+  * `ss_krusha_kong`, `ss_krusha_actor` and `ss_krusha_as_chunky` answer "Chunky" for progress and
+    content, and only in Adventure.
+  * `ss_tbspot_put` / `get` / `take` hold the Tag Barrel spotlight while its field holds Krusha's
+    slot.
+  * `ss_krusha_slot_open` / `ss_chunky_slot_open` decide the barrel locks.
+* **No player-on-player damage** (2026-12-14): `ss_drop_player_hit`, called at the entry of
+  `func_global_asm_80679DC4`, makes that function return when both the victim and the source are
+  player Kongs. Kong Battle's Kong-vs-Kong hitboxes otherwise hurt whichever Kong was stacked on
+  another at arrival. Each dropped hit logs `ev=pvp_drop`.
+
+Every helper is gated so that it does nothing outside Adventure co-op. Kong Battle and single player
+take the vanilla path.
+
+#### 11. Automated play-testing (2026-12-13, development tool)
+
+**`src/game/autotest.cpp`** (new), **`src/main/main.cpp`**, **`src/game/recomp_api.cpp`**, and the
+RecompFrontend patch. This lets a scenario in the mod play the game with virtual controllers and
+report PASS/FAIL, with nobody at the keyboard (`docs/splitscreen/AUTOTEST.md`). Every part is
+inert unless the `DK64_AUTOTEST` environment variable is set, so an ordinary launch is unchanged.
+
+* **Virtual controllers.** `main.cpp`'s `get_input` and `get_connected_device_info` callbacks
+  answer from pads the mod sets each frame. `recomp_get_effective_player_count` and
+  `recomp_get_connected_controller_count` return their number, and the host's own controller
+  assignment is skipped.
+* **A watchdog** turns every outcome into a result file and an exit code: finished, timed out,
+  hung, never started, or an error dialog, which would otherwise park the run. Windows Error
+  Reporting dialogs are suppressed, so a crash ends the process.
+* **Six base exports** for the mod: `recomp_autotest_active`, `_players`, `_scenario_is`,
+  `_set_pad`, `_tick` and `_finish`.
+* **`APP_FOLDER_PATH` on Windows** (RecompFrontend `file.cpp`), as Linux and macOS already had. The
+  runner points it at a throwaway folder, so a test never touches the player's saves.
+  `portable.txt` can't do this: assets load relative to the working directory on Windows, so
+  that directory must stay the repo root.
+* **`DK64_CRASH_LOG`** gives a run its own crash log.
+* **`recompinput::dbg_flush`** drains the debug log before the process ends.
 
 #### What did *not* need changing
 
@@ -535,26 +652,33 @@ symptoms were all the same bug.
 
 **Known, not yet fixed:**
 
-* **Progress is not written to EEPROM.** `saveTheGame` is gated on `cc_number_of_players == 1`, so
-  an Adventure splitscreen session never persists. In-RAM flags now work correctly, so a session
-  plays properly, but progress made in co-op is lost on quit.
+* **Progress is not written to EEPROM — FIXED.** `saveTheGame` is gated on
+  `cc_number_of_players == 1`, so an Adventure splitscreen session never persisted. The mod's
+  `RECOMP_PATCH` of `func_global_asm_8060DEC8` relaxes only that test, on Adventure splitscreen
+  maps, and saves the shared record 0 (`splitscreen_main.c`, "Let a co-op session actually save").
 * **Per-player collectable records.** `D_global_asm_807FC950` really is `PlayerProgress[4]`, one
   record per player, and players 2-N do have blank ones. That does *not* cause any of the symptoms
   above — the Tag Barrel and the door gates read flags, not this array — but it does mean the HUD
-  and collectable accounting are per-player rather than shared. This is the shared-inventory work
-  listed under deferred polish.
+  and collectable accounting are per-player rather than shared. Since fixed: the HUD counters and
+  pickups are repointed at record 0, and records 1-3 are a per-frame copy of it (ARCHITECTURE.md
+  §6, "Per-player progress records"). Awaiting play-test.
 * **Cutscene clock speed.** With one `ACTOR_CAMERA` per player the cutscene clock may be advanced
   once per camera, i.e. N times per frame. Reported as high-confidence, but its verifier did not
   run, so it is unconfirmed; worth checking if cutscenes look fast or truncated.
 
-**Designed but not implemented — shared level transitions.** The intended behaviour: only one area
+**Shared level transitions — implemented.** The intended behaviour: only one area
 is loaded at a time; any *one* Kong entering a **main level** entrance loads **all** players into
 that area, everyone spawning at the entrance, so all Kongs play the same level simultaneously.
 Within a level players should be able to move between sub-areas without dragging the others along.
 There is an honest conflict to resolve here: if DK64 sub-areas are separate maps, independent
 within-level movement contradicts "one area loaded at a time".
 
-**Designed but not implemented — boss battles.** Most bosses admit only one specific Kong. The
+*Status: the main-level entrances work as designed (shared arrival point), and sub-areas were
+decided on 2026-11-01 to keep pulling everyone along, since the engine holds one map at a time.*
+
+**Boss battles — implemented 2026-12-08 as one shared fight, awaiting play-test.** See the "Co-op
+boss fights" row in the [subsystem status table](docs/splitscreen/ARCHITECTURE.md#subsystem-status).
+The original design, kept for reference: most bosses admit only one specific Kong. The
 intended behaviour: all players spawn into the boss map as that same required Kong and each plays
 their own instance; the first to win and collect the key exits, which flips the win flag for
 everyone, and all players then return to their previous Kongs at their previous location. Whether
@@ -570,8 +694,9 @@ against one boss may be the honest alternative.
 * An in-game player-count preference (Auto / 2 / 3 / 4). The plumbing exists as
   `g_user_player_pref` in `player_alloc.c` but is hard-wired to Auto.
 
-**Must be removed before any release:**
-* `mods/dk64_splitscreen_main_game/src/zz_test_force_unlock.c` (force-unlocks all Kongs)
+**Development scaffolding still in the alpha builds** (to be removed before a stable release; the
+force-unlock file `zz_test_force_unlock.c` is already gone). The debug log it writes,
+`%LOCALAPPDATA%\DK64Recompiled\dk64_input_debug.log`, is rewritten at every launch:
 * All `dbg_log` / `dbg_start_logging` scaffolding in `lib/RecompFrontend/recompinput`
 * The `recomp_puts` tee in `src/game/recomp_api.cpp` and the `dbg_start_logging()` call in
   `src/main/main.cpp`

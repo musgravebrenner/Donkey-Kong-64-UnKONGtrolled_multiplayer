@@ -142,6 +142,203 @@ void lightningSetter0(f32 arg0, f32 arg1, f32 arg2, f32 arg3, s16 arg4) {
     }
 }
 
+/* @recomp: Splitscreen - a respawn void respawns the player who fell (batch 2, 2026-11-27).
+ *
+ * Trigger action type 15 (D_global_asm_807557A0[15] = {0, 0x000C, 0, 0, 0x06, 0, NULL},
+ * done/triggers.c) sends message 6 to this controller: "respawn at exit args[0]". Case 6 below
+ * runs `extra_player_info_pointer->unk100 = 1; func_global_asm_806C92C4(exit)`, and 806C92C4 ->
+ * 806C9434 -> 806C90C4 all act on gCurrentPlayer (code_CC800.c:523-622). In single player that
+ * is the only Kong. Here it is the loading-zone controller's ACTOR tick, where gCurrentPlayer,
+ * extra_player_info_pointer and cc_player_index still hold the LAST player ticked, so in co-op
+ * the last player was warped (loop sounds 0/1 stopped, camera reset) and the one who fell kept
+ * falling. 806CFF9C, at the end of 806C9434, also reads current_character_index[cc_player_index]
+ * (code_CEAE0.c:2146), so cc_player_index has to follow the player too.
+ *
+ * The message carries no player: 8067AB20 copies only the 8 argument bytes (code_7CA80.c:1155),
+ * and not_in_zone is ORed over all players. The mod's func_global_asm_8072EA90 patch records the
+ * first player inside a firing zone, but that is mod-side static state this file cannot reach,
+ * it keeps only the lowest index, and it is only valid if this controller ticks in the same
+ * frame as the dispatcher. So the zone test is re-run here instead, which is independent of
+ * that timing: every trigger holding a type-15 action for this exit, every player inside its
+ * cylinder (the same test as func_global_asm_8072EA90, done/triggers.c:238-289). Players who fell
+ * in together are all respawned. If nobody is inside any more (message handled a frame late and
+ * the Kong already fell through the bottom of a finite-height zone, or an exit-type zone), the
+ * player nearest the last fired zone's origin, D_global_asm_807FDCB8/BA/BC (written by the
+ * dispatcher, done/triggers.c:226-228), is taken. Each respawn runs the vanilla pair with that
+ * player's context, then the context is put back exactly. The 2+ player consumable wipe inside
+ * 806C9434 (func_multiplayer_800268DC) is skipped by the us.toml hook at 0x806C9520.
+ * Log: ev=void src=zone how=zone|near (p = the player respawned). */
+int ss_adventure_splitscreen(void); /* patches_ui.c - Adventure splitscreen, Kong Battle excluded */
+extern s16 D_global_asm_807FDCBA;
+extern u8 cc_player_index;      /* this file does not include variables.h / patches_ui.h */
+extern u8 cc_number_of_players;
+extern u32 object_timer;
+
+typedef struct SsTrigAction {
+    s16 type;
+    u16 args[4];
+} SsTrigAction;
+
+/* TriggerData (done/triggers.c), with its TriggerRawItem flattened in: 0x3A bytes. */
+typedef struct SsTrigItem {
+    s16 x;
+    s16 y;
+    s16 z;
+    s16 radius;
+    s16 height;
+    s16 unkA;
+    u8 activation_type;
+    u8 default_active_state;
+    u8 unkE; /* action count */
+    u8 unkF;
+    SsTrigAction data[4];
+    u8 not_in_zone;
+    u8 active;
+} SsTrigItem;
+
+/* TriggersRDRAM, which D_global_asm_80755A14 points at (0x807FDCB0). */
+typedef struct SsTrigTable {
+    s16 count;
+    SsTrigItem *data;
+} SsTrigTable;
+
+extern SsTrigTable *D_global_asm_80755A14;
+
+#define SS_VOID_TRIGGER_ACTION 15
+
+static u8 ss_void_inside(SsTrigItem *t, Actor *pl) {
+    f32 d;
+
+    if ((t->height == -1) || ((t->y <= pl->y_position) && (pl->y_position < (t->y + t->height)))) {
+        d = ((t->x - pl->x_position) * (t->x - pl->x_position)) + ((t->z - pl->z_position) * (t->z - pl->z_position));
+        if (d < (t->radius * t->radius)) {
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
+
+/* The last exit a void respawn served and when (object_timer), for the duplicate-message guard. */
+static s16 ss_void_last_exit = -1;
+static u32 ss_void_last_frame = 0;
+
+static void ss_void_respawn(s16 exit) {
+    Actor *saved_player = gCurrentPlayer;
+    PlayerAdditionalActorData *saved_paad = extra_player_info_pointer;
+    u8 saved_index = cc_player_index;
+    const char *how = "zone";
+    u8 mask = 0;
+    s32 i;
+    s32 j;
+    s32 k;
+
+    if ((D_global_asm_80755A14 != NULL) && (D_global_asm_80755A14->data != NULL)) {
+        for (j = 0; j < D_global_asm_80755A14->count; j++) {
+            SsTrigItem *t = &D_global_asm_80755A14->data[j];
+            for (k = 0; (k < t->unkE) && (k < 4); k++) {
+                if ((t->data[k].type == SS_VOID_TRIGGER_ACTION) && ((s16)t->data[k].args[0] == exit)) {
+                    for (i = 0; (i < cc_number_of_players) && (i < 4); i++) {
+                        Actor *pl = character_change_array[i].playerPointer;
+                        if (character_change_array[i].does_player_exist && (pl != NULL) && ss_void_inside(t, pl)) {
+                            mask |= (u8)(1 << i);
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    if (mask == 0) {
+        s32 best = -1;
+        f32 best_d = 0.0f;
+
+        /* Nobody is inside a matching void zone any more. Review fix (code-1, 2026-11-27): the
+         * first version then respawned whoever was nearest the last fired zone, unconditionally.
+         * But a second message 6 for the same exit (two void zones sharing an exit, or an
+         * activation-type-2 zone firing again before this controller ran) finds the cylinders
+         * already empty, because the first call respawned everyone inside, and would warp an
+         * innocent player standing nearby. So: (1) an exit served in the last 2 frames is a
+         * duplicate, and nobody is respawned; (2) otherwise only a player who is plausibly the one
+         * who fell is a candidate - within 1.5x a matching zone's radius horizontally and not above
+         * its top (they may have dropped through the bottom of a finite-height zone already). */
+        how = "none";
+        if ((exit == ss_void_last_exit) && ((u32)(object_timer - ss_void_last_frame) <= 2)) {
+            /* duplicate: everyone inside was respawned by the first message */
+        } else if ((D_global_asm_80755A14 != NULL) && (D_global_asm_80755A14->data != NULL)) {
+            for (i = 0; (i < cc_number_of_players) && (i < 4); i++) {
+                Actor *pl = character_change_array[i].playerPointer;
+                s32 candidate = FALSE;
+                f32 dx;
+                f32 dy;
+                f32 dz;
+                f32 d;
+
+                if (!character_change_array[i].does_player_exist || (pl == NULL)) {
+                    continue;
+                }
+                for (j = 0; (j < D_global_asm_80755A14->count) && !candidate; j++) {
+                    SsTrigItem *t = &D_global_asm_80755A14->data[j];
+                    for (k = 0; (k < t->unkE) && (k < 4); k++) {
+                        if ((t->data[k].type == SS_VOID_TRIGGER_ACTION) && ((s16)t->data[k].args[0] == exit)) {
+                            f32 hx = t->x - pl->x_position;
+                            f32 hz = t->z - pl->z_position;
+                            f32 r = t->radius * 1.5f;
+                            if ((((hx * hx) + (hz * hz)) < (r * r)) &&
+                                ((t->height == -1) || (pl->y_position < (t->y + t->height)))) {
+                                candidate = TRUE;
+                            }
+                            break;
+                        }
+                    }
+                }
+                if (!candidate) {
+                    continue;
+                }
+                dx = pl->x_position - D_global_asm_807FDCB8;
+                dy = pl->y_position - D_global_asm_807FDCBA;
+                dz = pl->z_position - D_global_asm_807FDCBC;
+                d = (dx * dx) + (dy * dy) + (dz * dz);
+                if ((best < 0) || (d < best_d)) {
+                    best = i;
+                    best_d = d;
+                }
+            }
+            if (best >= 0) {
+                mask = (u8)(1 << best);
+                how = "near";
+            }
+        }
+        if (mask == 0) {
+            recomp_printf("[SS] t=%d m=%d np=%d p=* ev=void src=zone how=none exit=%d\n",
+                (int)object_timer, (int)current_map, (int)cc_number_of_players, (int)exit);
+        }
+    }
+    if (mask != 0) {
+        ss_void_last_exit = exit;
+        ss_void_last_frame = object_timer;
+    }
+    for (i = 0; (i < cc_number_of_players) && (i < 4); i++) {
+        Actor *pl;
+
+        if (!(mask & (1 << i))) {
+            continue;
+        }
+        pl = character_change_array[i].playerPointer;
+        gCurrentPlayer = pl;
+        extra_player_info_pointer = pl->PaaD;
+        cc_player_index = i;
+        /* The vanilla case-6 pair, now acting on player i. */
+        extra_player_info_pointer->unk100 = 1;
+        func_global_asm_806C92C4(exit);
+        recomp_printf("[SS] t=%d m=%d np=%d p=%d ev=void src=zone how=%s exit=%d x=%d y=%d z=%d\n",
+            (int)object_timer, (int)current_map, (int)cc_number_of_players, (int)i, how, (int)exit,
+            (int)pl->x_position, (int)pl->y_position, (int)pl->z_position);
+    }
+    gCurrentPlayer = saved_player;
+    extra_player_info_pointer = saved_paad;
+    cc_player_index = saved_index;
+}
+
 RECOMP_PATCH void func_global_asm_8068AD7C(void) {
     Struct807FBB70_unk278 *temp_s0;
     s32 i; // 60
@@ -245,6 +442,14 @@ RECOMP_PATCH void func_global_asm_8068AD7C(void) {
             }
             break;
         case 0x6:
+            /* SS-INSTR BEGIN */
+            /* Adventure splitscreen: respawn the player(s) actually in the void - see
+             * ss_void_respawn above. Kong Battle and single player run the vanilla pair. */
+            if (ss_adventure_splitscreen()) {
+                ss_void_respawn(temp_s0->unk0);
+                break;
+            }
+            /* SS-INSTR END */
             extra_player_info_pointer->unk100 = 1;
             func_global_asm_806C92C4(temp_s0->unk0);
             break;
@@ -314,6 +519,26 @@ RECOMP_PATCH void func_global_asm_8068AD7C(void) {
             break;
         case 0x1C:
             D_global_asm_8076A0A6 = *newly_pressed_input;
+            /* SS-INSTR BEGIN */
+            /* @recomp: Splitscreen - K. Lumsy's button code (cutscene command 0x1C) read only player
+             * 1's presses, newly_pressed_input[0]. In Adventure splitscreen any player who is in play
+             * can enter it: not knocked out and not in their personal pause menu, both of which set
+             * SS_PAUSE_FREEZE_BIT 0x20 in PaaD->unk1F4 (batch 2, 2026-11-27). The batch-2 spec put this
+             * in a us.toml hook on the original body, which never runs because this function is
+             * RECOMP_PATCHed here (review finding B1). newly_pressed_input[i] is zeroed by the poll
+             * for every port alike during a 0x11 cutscene, so whenever player 1's [0] works here, the
+             * other players' entries do too. */
+            if (ss_adventure_splitscreen() && (character_change_array != NULL)) {
+                s32 ss_i;
+                for (ss_i = 1; (ss_i < cc_number_of_players) && (ss_i < 4); ss_i++) {
+                    Actor *ss_pl = character_change_array[ss_i].playerPointer;
+                    if (character_change_array[ss_i].does_player_exist && (ss_pl != NULL) &&
+                        (ss_pl->PaaD != NULL) && !(ss_pl->PaaD->unk1F4 & 0x20)) {
+                        D_global_asm_8076A0A6 |= newly_pressed_input[ss_i];
+                    }
+                }
+            }
+            /* SS-INSTR END */
             break;
         case 0x1A:
             character_change_array->playerPointer->PaaD->unk1F0 |= 0x80000000;

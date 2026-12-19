@@ -91,6 +91,12 @@ extern u8 D_global_asm_807ECDFC[4]; /* compacted port table */
  * player 0 regardless of what the recompiled game does. This exits that mode
  * and binds the first N controllers to player slots 0..N-1. */
 RECOMP_IMPORT("*", void recomp_set_splitscreen_player_count(s32 count));
+/* Tag Barrel Krusha slot: publish GLOBALFLAG_KRUSHA_MENU (0x21) each frame:
+ *   recomp_ss_set_krusha_unlocked(isFlagSet(0x21, FLAG_TYPE_GLOBAL)); */
+RECOMP_IMPORT("*", void recomp_ss_set_krusha_unlocked(s32 unlocked));
+extern u8 isFlagSet(s16 flagIndex, u8 flagType); /* same declaration as kong_unlocks.c */
+/* Mid-map controller change: keep surviving pads on their slots (src/game/recomp_api.cpp). */
+RECOMP_IMPORT("*", void recomp_splitscreen_refresh_controllers(s32 count));
 
 /* How many physical controllers SDL currently sees. The player count must be
  * capped to this: once single-player mode is off, any player slot without an
@@ -158,6 +164,24 @@ static const u16 splitscreen_eligible_maps[] = {
     MAP_BATTLE_ARENA_FOREST_FRACAS, MAP_BATTLE_ARENA_BISH_BASH_BRAWL,
     MAP_BATTLE_ARENA_KAMIKAZE_KREMLINGS, MAP_BATTLE_ARENA_PLINTH_PANIC,
     MAP_BATTLE_ARENA_PINNACLE_PALAVER, MAP_BATTLE_ARENA_SHOCKWAVE_SHOWDOWN,
+    /* Free-roam bonus minigames (2026-12-08): everyone in at once, each as their own Kong. Their
+     * goals are team totals already (enemies_killed, and the minigame coin counter every player's
+     * HUD points at, D_global_asm_80750AC4), exits are triggers that fire for any player, and a
+     * player who fails (falls, is caught) is knocked out until the last one is - see
+     * ss_minigame_coop_tick (patches_ui.c). Bonus games built around one player (crosshair
+     * games, the slot machine, Kremling Kosh, Beaver Bother, Minecart Mayhem) are NOT here: they
+     * stay single-player and RELAY - a failed attempt passes the game to the next player
+     * (patches_ui.c ss_relay_*). */
+    MAP_MAD_MAZE_MAUL_EASY, MAP_MAD_MAZE_MAUL_NORMAL, MAP_MAD_MAZE_MAUL_HARD,
+    MAP_MAD_MAZE_MAUL_INSANE,
+    MAP_STEALTHY_SNOOP_VERY_EASY, MAP_STEALTHY_SNOOP_EASY, MAP_STEALTHY_SNOOP_NORMAL,
+    MAP_STEALTHY_SNOOP_NORMAL_NO_LOGO, MAP_STEALTHY_SNOOP_HARD,
+    MAP_STASH_SNATCH_EASY, MAP_STASH_SNATCH_NORMAL, MAP_STASH_SNATCH_HARD,
+    MAP_STASH_SNATCH_INSANE,
+    MAP_SPLISH_SPLASH_SALVAGE_EASY, MAP_SPLISH_SPLASH_SALVAGE_NORMAL,
+    MAP_SPLISH_SPLASH_SALVAGE_HARD,
+    MAP_SPEEDY_SWING_SORTIE_EASY, MAP_SPEEDY_SWING_SORTIE_NORMAL,
+    MAP_SPEEDY_SWING_SORTIE_HARD,
     /* Hub and overworld */
     MAP_DK_ISLES_OVERWORLD, MAP_DK_ISLES_SNIDES_ROOM, MAP_DK_HOUSE, MAP_KLUMSY,
     MAP_TRAINING_GROUNDS, MAP_FAIRY_ISLAND, MAP_TROFF_N_SCOFF,
@@ -213,6 +237,48 @@ static u8 map_is_splitscreen_eligible(Maps map) {
     return 0;
 }
 
+/* Co-op boss fights (2026-12-08). User's spec (play-test 2026-11-28): the fight stays
+ * MULTIPLAYER - one shared fight, every player spawns as the boss's required Kong, only the
+ * entering player has to be that Kong (the user reported "both players must be the correct Kong
+ * and enter together" as a bug), a death blacks out that player's screen until everyone is out
+ * or someone wins, the key counts for everyone, and afterwards everyone goes back to their own
+ * Kong and position.
+ *
+ * Deliberately NOT in splitscreen_eligible_maps: a boss map is still a "detour" as far as the
+ * transition bookkeeping in func_global_asm_805FF5A0 is concerned (source eligible, destination
+ * not), which is exactly what saves everyone's position and captures who walked in. The decision
+ * in splitscreen_decide_player_count then makes it multiplayer anyway.
+ *
+ * The seven level bosses only. Not here, and why:
+ *   - MAP_FUNGI_SPIDER is already splitscreen-eligible (a mini-boss inside the level);
+ *   - the K. Rool phases change Kong (and map) between rounds through their own sequencing, and
+ *     the Tiny/Chunky phases are built around one player - left single player until the level
+ *     bosses are play-tested. */
+static u8 map_is_coop_boss(Maps map) {
+    switch ((u16)map) {
+        case MAP_JAPES_ARMY_DILLO:
+        case MAP_AZTEC_DOGADON:
+        case MAP_FACTORY_MAD_JACK:
+        case MAP_GALLEON_PUFFTOSS:
+        case MAP_FUNGI_DOGADON:
+        case MAP_CAVES_ARMY_DILLO:
+        case MAP_CASTLE_KING_KUT_OUT:
+            return 1;
+        default:
+            return 0;
+    }
+}
+
+/* The boss's required Kong, captured by func_global_asm_805FF5A0 while we are still on the map
+ * with the boss door (Troff 'n' Scoff), from the same table and level index the door's own check
+ * reads (func_global_asm_8064EB9C, propScripts.c:3272-3280). Captured there rather than at the
+ * boss map's load so the level index is read in exactly the context the vanilla check reads it.
+ * Consumed by splitscreen_decide_player_count. 0xFF = nothing captured. */
+static u8 s_boss_kong = 0xFF;
+extern u8 D_global_asm_807446F0[];
+extern u8 D_global_asm_8076A0AB;
+extern u8 getLevelIndex(u8 map, u8 arg1);
+
 static u8 s_shop_entry_kong = 0xFF; /* 0xFF = nothing captured */
 
 /* Where each player stood before somebody stepped into a shop. Applied by the
@@ -267,6 +333,30 @@ static u8 s_kong_snapshot[MAX_SPLITSCREEN_PLAYERS];
 static u8 s_kong_snapshot_count = 0;
 
 static u8 splitscreen_take_shop_kong(void);
+
+/* Krusha (2026-11-27): may the snapshot be restored for n players? Every entry must be a
+ * character this save can play (kong_character_allowed: an unlocked Kong, or Krusha while he is
+ * available - so 0xFF "no record yet" and the 6/7 transforms are refused), and Chunky and Krusha
+ * must not both be present (Krusha is Chunky's double, never in play alongside him). Refusing
+ * also stops a snapshot from one save file carrying a Kong the next file has not unlocked:
+ * s_kong_snapshot is not cleared at the main menu. */
+static u8 splitscreen_snapshot_valid(const UnlockedKongsInfo *info, u8 n) {
+    u8 i, chunky = 0, krusha = 0;
+
+    for (i = 0; i < n; i++) {
+        u8 c = s_kong_snapshot[i];
+        if (!kong_character_allowed(info, c)) {
+            return 0;
+        }
+        if (c == KONG_CHUNKY) {
+            chunky = 1;
+        }
+        if (c == KONG_KRUSHA) {
+            krusha = 1;
+        }
+    }
+    return !(chunky && krusha);
+}
 
 /* Set by the reload that follows a player leaving, until the next map load; it
  * lets a single remaining player keep their own Kong and position. */
@@ -361,6 +451,49 @@ static void splitscreen_decide_player_count(void) {
          * per-player spawn loop in func_global_asm_806C7D40, which is what reads
          * it to decide which model to spawn. */
         u8 shop_kong = splitscreen_take_shop_kong();
+        u8 boss_kong = s_boss_kong;
+
+        s_boss_kong = 0xFF;
+        /* Co-op boss fight (2026-12-08): everyone goes in, as the boss's Kong. Only when the
+         * boss door was walked through from a co-op session (s_boss_kong is captured only
+         * then), so a true single-player session's boss is untouched. */
+        if (map_is_coop_boss(current_map) && boss_kong <= KONG_CHUNKY) {
+            info = get_unlocked_kongs();
+            active_count = calculate_active_player_count(info.roster_count);
+            controller_count = recomp_get_effective_player_count();
+            if (controller_count < 1) {
+                controller_count = 1;
+            }
+            if (active_count > (u8)controller_count) {
+                active_count = (u8)controller_count;
+            }
+            if (active_count >= 2) {
+                u8 i;
+                s_we_forced_multiplayer = 1;
+                for (i = 0; i < active_count; i++) {
+                    current_character_index[i] = boss_kong;
+                }
+                D_global_asm_807FBB64 |= SPLITSCREEN_ALLOW_MULTIPLAYER_BIT;
+                D_global_asm_80750AB8 = 0;
+                D_global_asm_80750AC0 = active_count;
+                func_global_asm_8060AA58(0xFF);
+                recomp_set_splitscreen_player_count((s32)active_count);
+                recomp_printf("[SS] t=0 m=%d np=%d p=* ev=bossentry kong=%d entered_as=%d\n",
+                    (int)current_map, (int)active_count, (int)boss_kong, (int)shop_kong);
+                return;
+            }
+            /* Down to one player (a controller went away): the co-op boss door opens when ANY
+             * player is the boss Kong, so whoever walked in may not be; go in as the boss Kong. */
+            shop_kong = boss_kong;
+        }
+        /* Krusha (2026-11-27) only exists in co-op: a detour runs with cc_number_of_players == 1,
+         * where none of the Adventure-splitscreen-gated Chunky-double rules apply and the shop /
+         * boss Kong tables have five entries. He walks in as Chunky - whose progress record is
+         * his anyway - and the snapshot (untouched while single player) restores Krusha on the
+         * way back out. */
+        if (shop_kong == KONG_KRUSHA) {
+            shop_kong = KONG_CHUNKY;
+        }
         if (shop_kong != 0xFF) {
             current_character_index[0] = shop_kong;
         }
@@ -370,7 +503,7 @@ static void splitscreen_decide_player_count(void) {
     }
 
     info = get_unlocked_kongs();
-    active_count = calculate_active_player_count(info.unlocked_count);
+    active_count = calculate_active_player_count(info.roster_count); /* Kongs + Krusha while Chunky is locked */
 
     controller_count = recomp_get_effective_player_count();
     if (controller_count < 1) {
@@ -384,8 +517,15 @@ static void splitscreen_decide_player_count(void) {
         /* One player left after the others quit: they keep their own Kong (the
          * spawn loop reads current_character_index[0]). Position is restored in
          * splitscreen_share_arrival_point. */
-        if (s_after_leave && s_kong_snapshot_count >= 1) {
+        if (s_after_leave && s_kong_snapshot_count >= 1 && s_kong_snapshot[0] <= KONG_KRUSHA) {
             current_character_index[0] = s_kong_snapshot[0];
+        }
+        /* Krusha (2026-11-27) only exists in co-op - every rule that makes him Chunky's double is
+         * gated on Adventure splitscreen - so a session that drops to one player turns him into
+         * Chunky, or into DK while Chunky is still locked (a locked Chunky could never come back
+         * through the Tag Barrel). */
+        if (current_character_index[0] == KONG_KRUSHA) {
+            current_character_index[0] = (info.unlocked_mask & KONG_BIT_CHUNKY) ? KONG_CHUNKY : KONG_DK;
         }
         recomp_set_splitscreen_player_count(1);
         return;
@@ -407,7 +547,7 @@ static void splitscreen_decide_player_count(void) {
      * are about to spawn and every entry is a real Kong index; otherwise fall
      * back to a fresh assignment. That covers the first load of a session and
      * any change in player count. */
-    if (s_kong_snapshot_count >= active_count) {
+    if (s_kong_snapshot_count >= active_count && splitscreen_snapshot_valid(&info, active_count)) {
         u8 i;
         for (i = 0; i < active_count; i++) {
             current_character_index[i] = s_kong_snapshot[i];
@@ -422,8 +562,9 @@ static void splitscreen_decide_player_count(void) {
     func_global_asm_8060AA58(0xFF);
     recomp_set_splitscreen_player_count((s32)active_count);
 
-    recomp_printf("[ss] hook: map=%d unlocked=%d controllers=%d active=%d present_mask=%02X active_mask=%02X ports=%d,%d,%d,%d\n",
-        (int)current_map, (int)info.unlocked_count, (int)controller_count, (int)active_count,
+    recomp_printf("[ss] hook: map=%d unlocked=%d roster=%d krusha=%d controllers=%d active=%d present_mask=%02X active_mask=%02X ports=%d,%d,%d,%d\n",
+        (int)current_map, (int)info.unlocked_count, (int)info.roster_count, (int)info.krusha_available,
+        (int)controller_count, (int)active_count,
         (unsigned)D_global_asm_807ECD09, (unsigned)D_global_asm_807ECDF8,
         (int)D_global_asm_807ECDFC[0], (int)D_global_asm_807ECDFC[1],
         (int)D_global_asm_807ECDFC[2], (int)D_global_asm_807ECDFC[3]);
@@ -589,8 +730,12 @@ RECOMP_CALLBACK("*", "recomp_on_map_load") void splitscreen_share_arrival_point(
      * or minigame runs as one player, so nothing here executes while we are in
      * there, and the data is still waiting when we come back out. The clear
      * below therefore only runs on a splitscreen map - the return - after which
-     * a normal transition falls back to the shared arrival point. */
-    if (s_shop_return_count != 0) {
+     * a normal transition falls back to the shared arrival point.
+     *
+     * A co-op boss map (2026-12-08) is the exception to "a detour runs as one player": it is
+     * multiplayer, so this callback does run there, and must leave the pending set alone -
+     * a lost fight exits back to Troff 'n' Scoff, where everyone should be put back. */
+    if (s_shop_return_count != 0 && !map_is_coop_boss(current_map)) {
         u8 restored = 0;
 
         /* Only restore on returning to the exact map the positions were taken
@@ -936,7 +1081,9 @@ static void splitscreen_charselect_input(void);
  * leave the old frame on screen.
  *
  * Only in a session the mod forced into splitscreen: a real Kong Battle keeps its menu's values.
- * Kong index >= 5 (Rambi / Enguarde transforms) is not in the applier's table and is ignored. */
+ * Index 5 is Krusha (2026-11-27): the applier's table D_global_asm_80750100 is keyed by actor type
+ * and has a row for actor 7 (model 0xDB) - read from the ROM - so he takes slots like a Kong.
+ * 6/7 (Rambi / Enguarde transforms, actors 8/9) have no row and are ignored. */
 extern s32 D_global_asm_807552F4[];
 
 static u8 s_col_active = 0;
@@ -998,7 +1145,7 @@ static void splitscreen_assign_kong_colours(void) {
         }
         visited[best] = 1;
         kong = s_col_kong[best];
-        if (kong < 5) {
+        if (kong <= KONG_KRUSHA) {
             while (slot < 3 && taken[kong][slot]) {
                 slot++;
             }
@@ -1042,8 +1189,11 @@ static void ss_ammo_probe(void) {
  * pointed into their own unsaved PlayerProgress records; a us.toml hook on
  * func_global_asm_806F833C now repoints them at record 0, the shared save. This logs, on change,
  * this level's coloured bananas (all five Kongs) in record 0 and in records 1-3, plus the bananas
- * fed to Troff 'n' Scoff (record 0): with the fix, rec1-3 stay 0 whoever collects, and fed rises
- * when the hippo eats. Gated on two or more players. */
+ * fed to Troff 'n' Scoff (record 0): fed rises when the hippo eats. Gated on two or more players.
+ * Since 2026-11-28, records 1-3 are a per-frame copy of record 0 in Adventure co-op
+ * (ss_coop_progress_share, which runs after this probe), so rec1-3 now trail rec0 by one frame
+ * instead of staying 0, and only rec0 and fed trigger a line. A pickup that lands in records 1-3 is
+ * reported by ev=recleak instead. */
 extern u8 getLevelIndex(u8 map, u8 arg1);
 extern u8 D_global_asm_8076A0AB;
 static void ss_banana_probe(void) {
@@ -1071,7 +1221,9 @@ static void ss_banana_probe(void) {
     }
     for (r = 0; r < 5; r++) {
         if (now[r] != s_last[r]) {
-            changed = 1;
+            if ((r == 0) || (r == 4)) {   /* rec0 and fed; rec1-3 just follow rec0 (see above) */
+                changed = 1;
+            }
             s_last[r] = now[r];
         }
     }
@@ -1080,6 +1232,151 @@ static void ss_banana_probe(void) {
             (int)object_timer, (int)current_map, (int)cc_number_of_players, (int)lvl,
             (int)now[0], (int)now[1], (int)now[2], (int)now[3], (int)now[4]);
     }
+}
+
+/* Krusha's progress record mirrors Chunky's (Adventure co-op, 2026-11-27).
+ *
+ * Krusha (current_character_index 5) is Chunky's double: same bananas, coins, moves, ammo. The us.toml
+ * identity hooks send the main progress paths (806C8DE0, the barrel gate, flags) to character_progress[4],
+ * but ~15 sites index character_progress[current_character_index[...]] directly (D_807FD568 in the
+ * 8067B100 patch, the weapon gates in 806F6644, Troff 'n' Scoff 806BE09C, the prop-script banana gate
+ * 8064F358, the pause screens) and would read or write record 5, which is never saved (saveFile.c:893
+ * and :943 loop kongIndex < 5). Rather than hook each one, record 5 is kept a copy of record 4: once a
+ * frame, whatever changed in record 5 since the last copy (a delta per field, so a pickup, a spend or a
+ * bit set all carry over) is added to record 4, then record 4 is copied back into record 5. Chunky and
+ * Krusha are never in play together, so the two records are not written for different events in the
+ * same frame. Record 0 only: in Adventure co-op every player reads and writes record 0 (8067B100 patch,
+ * changeCollectableCount patch).
+ *
+ * Disarmed (no fold, just re-copied) whenever this is not Adventure splitscreen, and whenever record 5
+ * reads all-zero while the shadow does not: that is a reload/bzero of the progress block, and folding
+ * it would subtract the old totals from Chunky's freshly loaded record. */
+extern int gameIsInAdventureMode(void); /* same declaration as further down this file (:1779) */
+static u8 s_kr_armed = 0;
+static u8 s_kr_shadow_b[6];
+static u16 s_kr_shadow_h[44];
+static void ss_krusha_progress_mirror(void) {
+    u8 *b4, *b5;
+    u16 *h4, *h5;
+    s32 i;
+    u8 zero5 = 1, zeroS = 1;
+
+    if (!s_we_forced_multiplayer || (cc_number_of_players < 2) || !gameIsInAdventureMode()) {
+        s_kr_armed = 0;
+        return;
+    }
+    /* CharacterProgress (structs.h:152): u8 moves..unk5 at 0x0-0x5, then 44 u16 (coins,
+     * instrument_ammo, coloured_bananas[14], fed_to_tns[14], golden_bananas[14]); stride 0x5E. */
+    b4 = (u8 *)&D_global_asm_807FC950[0].character_progress[4];
+    b5 = (u8 *)&D_global_asm_807FC950[0].character_progress[5];
+    h4 = (u16 *)(b4 + 6);
+    h5 = (u16 *)(b5 + 6);
+    for (i = 0; i < 6; i++) {
+        if (b5[i]) zero5 = 0;
+        if (s_kr_shadow_b[i]) zeroS = 0;
+    }
+    for (i = 0; i < 44; i++) {
+        if (h5[i]) zero5 = 0;
+        if (s_kr_shadow_h[i]) zeroS = 0;
+    }
+    if (s_kr_armed && !(zero5 && !zeroS)) {
+        for (i = 0; i < 6; i++) {
+            b4[i] = (u8)(b4[i] + (u8)(b5[i] - s_kr_shadow_b[i]));
+        }
+        for (i = 0; i < 44; i++) {
+            h4[i] = (u16)(h4[i] + (u16)(h5[i] - s_kr_shadow_h[i]));
+        }
+    }
+    for (i = 0; i < 6; i++) {
+        b5[i] = b4[i];
+        s_kr_shadow_b[i] = b4[i];
+    }
+    for (i = 0; i < 44; i++) {
+        h5[i] = h4[i];
+        s_kr_shadow_h[i] = h4[i];
+    }
+    s_kr_armed = 1;
+}
+
+/* Records 1-3 share record 0's progress in Adventure co-op (2026-11-28).
+ *
+ * PlayerProgress D_global_asm_807FC950[4] has one record per PLAYER. In Adventure only record 0 is
+ * loaded and saved; records 1-3 are zeroed and never filled, and the 8067B100 patch below repoints
+ * only the live pointer D_global_asm_807FD568 at record 0. Vanilla code that indexes
+ * D_global_asm_807FC950[player] DIRECTLY therefore gave players 2-4 an empty record. Found by the
+ * Krusha review: 806E4740 reads moves from record cc_player_index, so as player 2-4 Diddy had no
+ * Chimpy Charge, Lanky no B move, and Chunky and Krusha no Primate Punch. A multiplier scan of
+ * RecompiledFuncs (every index with a coefficient that is a multiple of 0x306 added onto a
+ * PlayerProgress base) then found the rest. They are listed in us.toml, "Per-player progress
+ * records in Adventure co-op": Tiny's moves, the collectable weapon gates, a prop-script moves
+ * condition, the golden-banana count, the ammo-belt / instrument caps and the per-player HUD.
+ *
+ * Rather than one hook per read, character_progress (moves, Simian Slam, weapon, ammo belt,
+ * instrument, coins, instrument energy, bananas, fed bananas, golden bananas: bytes 0-0x233) of
+ * records 1-3 is overwritten with record 0's at every frame top. That also covers any reader the
+ * scan cannot see, such as one through a stored pointer. Nothing is folded back. The one live
+ * per-player WRITER, the rainbow coin (806F54E0), is pointed at record 0 by a us.toml hook. A fold
+ * would also let an unexpected writer reach the save. Instead the copy first compares each record
+ * with what it wrote last frame and logs any difference as ev=recleak - a per-player write that
+ * the copy is about to discard - so a writer the scan missed shows up in the next play-test. A
+ * record that reads all-zero was reset by the game, not written, and is not reported.
+ * Runs after ss_krusha_progress_mirror, so record 0's Krusha entry is already settled. Health,
+ * melons, ammo, oranges, crystals and film (0x2F0 on) are per player on purpose and are left alone.
+ * Same gate as the mirror: off in single player and Kong Battle, whose records really are per
+ * player. Stack-trivial: the shadow is static, and the loop is u16 because the 0x306 stride leaves
+ * records 1 and 3 only 2-byte aligned. */
+#define SS_CP_HALVES (0x234 / 2)
+static u8 s_share_armed = 0;
+static u16 s_share_shadow[SS_CP_HALVES];
+static u16 s_share_leak_logs = 0;
+static void ss_coop_progress_share(void) {
+    u16 *r0, *rp;
+    s32 p, i, diffs, first;
+    u8 zero;
+
+    if (!s_we_forced_multiplayer || (cc_number_of_players < 2) || !gameIsInAdventureMode()) {
+        s_share_armed = 0;
+        return;
+    }
+    r0 = (u16 *)&D_global_asm_807FC950[0].character_progress[0];
+    for (p = 1; p < 4; p++) {
+        rp = (u16 *)&D_global_asm_807FC950[p].character_progress[0];
+        if (s_share_armed) {
+            diffs = 0;
+            first = -1;
+            zero = 1;
+            for (i = 0; i < SS_CP_HALVES; i++) {
+                if (rp[i] != 0) {
+                    zero = 0;
+                }
+                if (rp[i] != s_share_shadow[i]) {
+                    if (first < 0) {
+                        first = i;
+                    }
+                    diffs++;
+                }
+            }
+            if ((diffs != 0) && !zero && (s_share_leak_logs < 64)) {
+                s_share_leak_logs++;
+                recomp_printf("[SS] t=%d m=%d np=%d p=%d ev=recleak off=0x%X was=%d now=%d n=%d\n",
+                    (int)object_timer, (int)current_map, (int)cc_number_of_players, (int)p,
+                    (int)(first * 2), (int)s_share_shadow[first], (int)rp[first], (int)diffs);
+            }
+        }
+        for (i = 0; i < SS_CP_HALVES; i++) {
+            rp[i] = r0[i];
+        }
+    }
+    for (i = 0; i < SS_CP_HALVES; i++) {
+        s_share_shadow[i] = r0[i];
+    }
+    if (!s_share_armed) {
+        /* Liveness, once per arming (each co-op map stretch): without it, "no recleak" could just
+         * mean the copy never ran (CLAUDE.md rule 4). ss_logcheck.py reports recleak against it. */
+        recomp_printf("[SS] t=%d m=%d np=%d p=* ev=recshare\n",
+            (int)object_timer, (int)current_map, (int)cc_number_of_players);
+    }
+    s_share_armed = 1;
 }
 
 RECOMP_CALLBACK("*", "dk64recomp_every_frame") void splitscreen_input_probe(void) {
@@ -1092,6 +1389,15 @@ RECOMP_CALLBACK("*", "dk64recomp_every_frame") void splitscreen_input_probe(void
     splitscreen_charselect_input();
     ss_ammo_probe();
     ss_banana_probe();
+    ss_krusha_progress_mirror();
+    ss_coop_progress_share();   /* after the mirror: records 1-3 get record 0 with Krusha's entry settled */
+    /* Tag Barrel Krusha slot (2026-11-27): the host predicate ss_krusha_slot_open (recomp_api.cpp)
+     * needs to know whether Krusha is unlocked - GLOBALFLAG_KRUSHA_MENU, 15 fairies - and a us.toml
+     * hook cannot call isFlagSet mid-function without saving the whole register context, so the
+     * mod publishes it here once a frame, at the frame top, before any barrel ticks. The batch's
+     * spec added the import but left the call site open; without this call the slot stays locked
+     * (the host defaults to "not unlocked", which is the safe side). */
+    recomp_ss_set_krusha_unlocked(isFlagSet(FLAG_KRUSHA_AVAILABLE, FLAG_TYPE_GLOBAL) ? 1 : 0);
 
     /* Telemetry samples FIRST, and deliberately before the early-out below.
      *
@@ -1246,11 +1552,23 @@ RECOMP_CALLBACK("*", "dk64recomp_every_frame") void splitscreen_input_probe(void
     /* Snapshot the live Kongs so a map transition can preserve them rather than
      * reassigning from the unlocked list - see splitscreen_decide_player_count.
      * Only sampled while a forced-splitscreen session is actually running, so a
-     * shop's single-Kong map cannot overwrite it. */
-    if (s_we_forced_multiplayer && cc_number_of_players >= 2) {
+     * shop's single-Kong map cannot overwrite it. Nor on a co-op boss map (2026-12-08):
+     * everyone there is the boss Kong, and the snapshot must still hold each player's own
+     * Kong when the fight ends, so they come back out as who they went in as. */
+    if (s_we_forced_multiplayer && cc_number_of_players >= 2 && !map_is_coop_boss(current_map)) {
         u8 i;
         for (i = 0; i < cc_number_of_players && i < MAX_SPLITSCREEN_PLAYERS; i++) {
-            s_kong_snapshot[i] = current_character_index[i];
+            u8 c = current_character_index[i];
+            /* Krusha (2026-11-27): 0-4 and KONG_KRUSHA (5) are player characters and are recorded.
+             * 6/7 are a Rambi/Enguarde transform in progress (code_CC800.c:449-461 maps them back
+             * through PaaD->unk1EE): keep what this slot recorded before the transform, or 0xFF if
+             * it has no record yet, which splitscreen_snapshot_valid refuses. Previously 6/7 were
+             * recorded and would have been restored as a transform on the next map. */
+            if (c <= KONG_KRUSHA) {
+                s_kong_snapshot[i] = c;
+            } else if (i >= s_kong_snapshot_count) {
+                s_kong_snapshot[i] = 0xFF;
+            }
         }
         s_kong_snapshot_count = (cc_number_of_players > MAX_SPLITSCREEN_PLAYERS)
             ? MAX_SPLITSCREEN_PLAYERS : cc_number_of_players;
@@ -1273,9 +1591,18 @@ RECOMP_CALLBACK("*", "dk64recomp_every_frame") void splitscreen_input_probe(void
      * What can be fixed immediately is the binding. If a pad is unplugged, its
      * host slot goes unassigned, and an unassigned slot falls back to input
      * profile 0 - the KEYBOARD profile - so that Kong would suddenly answer to
-     * the keyboard instead of going inert. Re-running the assignment for the
-     * pads that remain keeps every slot bound to a real controller, capped at
-     * the number of Kongs that currently exist so we never bind past them. */
+     * the keyboard instead of going inert.
+     *
+     * 2026-11-25: this used to re-run recomp_set_splitscreen_player_count(pads
+     * left), which made it worse. With one pad left, count 1 switches the host
+     * back to single-player merge mode, so the remaining pad drove EVERY Kong
+     * until the next map load. With 3-4 players, the fresh assignment hands the
+     * surviving pads to slots 0..n-1 in detection order, so a player could
+     * suddenly be steering someone else's Kong. recomp_splitscreen_refresh_
+     * controllers keeps each surviving pad on its own slot, leaves the dropped
+     * player's Kong idle, and puts a reconnected pad back in the idle slot. It
+     * is capped at the number of Kongs that currently exist, so we never bind
+     * past them. */
     {
         static s32 s_last_controller_count = -1;
         s32 now = recomp_get_effective_player_count();
@@ -1284,16 +1611,12 @@ RECOMP_CALLBACK("*", "dk64recomp_every_frame") void splitscreen_input_probe(void
             s_last_controller_count = now;
         }
         else if (now != s_last_controller_count) {
-            s32 bind = now;
-            if (bind > (s32)cc_number_of_players) {
-                bind = (s32)cc_number_of_players;
-            }
-            if (bind < 1) {
-                bind = 1;
-            }
-            recomp_printf("[ss] controllers %d -> %d; rebinding %d slot(s). Active player count stays %d until the next map load.\n",
-                (int)s_last_controller_count, (int)now, (int)bind, (int)cc_number_of_players);
-            recomp_set_splitscreen_player_count(bind);
+            recomp_printf("[ss] controllers %d -> %d; refreshing bindings in place. Active player count stays %d until the next map load.\n",
+                (int)s_last_controller_count, (int)now, (int)cc_number_of_players);
+            /* Capped at the Kongs that exist, not at the pads left: the dropped
+             * player's slot must stay reserved so their pad comes back to the same
+             * Kong. */
+            recomp_splitscreen_refresh_controllers((s32)cc_number_of_players);
             s_last_controller_count = now;
         }
     }
@@ -1532,7 +1855,10 @@ static u8 s_flag_map_cache_val = 0;
 static u8 current_map_is_adventure_splitscreen(void) {
     if (current_map != s_flag_map_cache_key) {
         s_flag_map_cache_key = current_map;
-        s_flag_map_cache_val = map_is_splitscreen_eligible(current_map);
+        /* Co-op boss maps too (2026-12-08): with 2+ players a map outside this test gets the
+         * throwaway flag block, and the boss's key and defeated flags would be lost. */
+        s_flag_map_cache_val = map_is_splitscreen_eligible(current_map)
+                            || map_is_coop_boss(current_map);
     }
     return s_flag_map_cache_val;
 }
@@ -1917,7 +2243,12 @@ RECOMP_PATCH void func_global_asm_8067B100(Actor *player) {
      * no coins and no bananas. It also matches saveTheGame, which only ever
      * persists record 0. */
     if (s_we_forced_multiplayer) {
-        D_global_asm_807FD568 = &D_global_asm_807FC950[0].character_progress[character];
+        /* Krusha (2026-11-27) is Chunky's double: his moves, weapon, ammo, coins and bananas are
+         * Chunky's, so his live record is Chunky's. character_progress[5] exists (PlayerProgress
+         * has [6]) but saveTheGame/loadTheGame only walk kongs 0-4 (saveFile.c:893/943), so
+         * anything written there would be lost. D_global_asm_807FD584 below keeps class 5: he
+         * still moves and animates as Krusha. */
+        D_global_asm_807FD568 = &D_global_asm_807FC950[0].character_progress[(character == KONG_KRUSHA) ? KONG_CHUNKY : character];
     } else {
         D_global_asm_807FD568 = &D_global_asm_807FC950[cc_player_index].character_progress[character];
     }
@@ -2328,6 +2659,15 @@ RECOMP_PATCH void func_global_asm_805FF5A0(Maps map) {
         if (best != 0xFF) {
             s_shop_entry_kong = current_character_index[best];
         }
+        /* Co-op boss fight (2026-12-08): the boss's Kong, from the door check's own table. */
+        s_boss_kong = 0xFF;
+        if (map_is_coop_boss(map)) {
+            s32 level = getLevelIndex(D_global_asm_8076A0AB, FALSE);
+            if (level >= 8) {
+                level = 0;
+            }
+            s_boss_kong = D_global_asm_807446F0[level];
+        }
         recomp_printf("[SS] t=%d m=%d np=%d p=%d ev=detour to=%d how=%s kong=%d req=%X req_type=%d\n",
             (int)object_timer, (int)current_map, (int)cc_number_of_players,
             (best == 0xFF) ? -1 : (int)best, (int)map, how,
@@ -2393,10 +2733,36 @@ RECOMP_PATCH void func_global_asm_806E4D84(void) {
     s32 pad_before;
     s32 type_before;
     s32 used;
+    /* SS-INSTR BEGIN */
+    Actor *ss_saved_p1;
+    s32 ss_swap_p1;
+    /* SS-INSTR END */
 
     pad_before = (s32)D_global_asm_807FBB70.unk2;
     type_before = (s32)D_global_asm_807FBB70.unk14;
+    /* SS-INSTR BEGIN */
+    /* @recomp: Splitscreen - the Gorilla Gone pad and the launch-pad sparkle act on the player
+     * who is ON the pad (batch 2, 2026-11-27). 806E56EC runs in that player's own tick, but its
+     * case 4 calls 806F1250(gPlayerPointer) (code_E4090.c:1810) and its case 0 calls
+     * 80686CF8(gPlayerPointer) (:1831); gPlayerPointer is always player 1. So player 2's Chunky
+     * on a Gorilla Gone pad turned PLAYER 1 invisible and set player 1's unk1F0 0x40, while the
+     * duration went into player 2's PaaD->unk1FE - player 1's countdown (806CB53C,
+     * code_CEAE0.c:740-756) then ran on a stale unk1FE and the GORILLA_GONE music could stick.
+     * Swapping only for types 4 and 0 leaves bananaports/warps/exits (9/5/3/10) untouched. */
+    ss_saved_p1 = gPlayerPointer;
+    ss_swap_p1 = s_we_forced_multiplayer && (cc_number_of_players >= 2) && (pad_before != 0)
+              && ((type_before == 4) || (type_before == 0))
+              && (gCurrentActorPointer != NULL) && (gCurrentActorPointer != gPlayerPointer);
+    if (ss_swap_p1) {
+        gPlayerPointer = gCurrentActorPointer;
+    }
+    /* SS-INSTR END */
     used = func_global_asm_806E56EC();
+    /* SS-INSTR BEGIN */
+    if (ss_swap_p1) {
+        gPlayerPointer = ss_saved_p1;
+    }
+    /* SS-INSTR END */
 
     recomp_printf("[padc] mode=%d player=%d retargets=%d pad=%d type=%d used=%d state=%d\n",
         (int)s_we_forced_multiplayer, (int)cc_player_index, (int)s_pad_retarget_hits,

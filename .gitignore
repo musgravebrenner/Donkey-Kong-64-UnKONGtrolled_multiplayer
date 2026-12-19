@@ -80,3 +80,6 @@ mods_out_verbose/
 mods/*/build/
 *.nrm
 __pycache__/
+
+# Automated play-test runs (mods/dk64_splitscreen_main_game/tools/ss_autotest.py)
+autotest_runs/

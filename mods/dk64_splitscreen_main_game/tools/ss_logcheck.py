@@ -302,6 +302,38 @@ def cmd_check(records, stats, args):
                   % (p, field, len(rs), first["t"],
                      first.get("p0", "?"), first.get("pn", "?")))
 
+    # Events that must never appear. Each one names a bug, not a state:
+    #   recleak    - something wrote player p's own progress record (records 1-3), which the
+    #                per-frame copy from record 0 discards (ss_coop_progress_share, 2026-11-28).
+    #                off / 0x5E = Kong, off % 0x5E = field (0 moves, 2 weapon, 6 coins, ...).
+    #   p1swapleak - an ss_as_player1_begin without its end, unwound at the next frame (batch 2).
+    print()
+    print("-" * 72)
+    print("MUST-NEVER-APPEAR EVENTS")
+    print("-" * 72)
+    # recleak can only be emitted while the copy runs; ev=recshare is its once-per-arming
+    # liveness line. No recshare = the copy never ran = no evidence either way (rule 4).
+    shares = sum(1 for r in records if r["ev"] == "recshare")
+    for evname, desc in (("recleak", "a write to a per-player progress record (lost)"),
+                         ("p1swapleak", "a player-1 swap left open across a frame")):
+        rs = [r for r in records if r["ev"] == evname]
+        if not rs:
+            if evname == "recleak" and shares == 0:
+                print("  NO DATA %-9s the record copy never armed (no ev=recshare) - no "
+                      "Adventure co-op in this log, or an old mod" % evname)
+            elif evname == "recleak":
+                print("  PASS  %-11s none (%s; copy armed %d time(s))" % (evname, desc, shares))
+            else:
+                print("  PASS  %-11s none (%s)" % (evname, desc))
+            continue
+        failed += 1
+        first = rs[0]
+        print("  FAIL  %-11s %d occurrence(s) - %s" % (evname, len(rs), desc))
+        for r in rs[:5]:
+            extra = " ".join("%s=%s" % (k, v) for k, v in r.items()
+                             if k not in ("t", "m", "np", "p", "ev"))
+            print("        t=%d m=%d p=%s %s" % (r["t"], r["m"], r["p"], extra))
+
     # Pad payload trace (ss_padtrace.c). This is the decisive section for the
     # bananaport: it separates "the fill never produced a pad for this player"
     # from "the pad was produced and then lost before the behaviour ran".

@@ -1031,8 +1031,57 @@ extern f32 D_global_asm_80754CE8;
 extern s16 D_global_asm_807FD800;
 extern f32 loading_zone_transition_speed;
 extern u8 loading_zone_transition_type;
+int ss_adventure_splitscreen(void); /* patches_ui.c */
+
+/* @recomp: Splitscreen - the interior ("no sky") backdrop, per tile (2026-11-28).
+ * Vanilla 8070770C (code_103AB0.c:686-717, black 0x00010001) sets a FULL-WINDOW scissor, fills
+ * the whole window, then leaves the scissor on character_change_array[0] (player 1's tile). The
+ * skybox manager below runs once per tile, so in splitscreen every tile pass wiped every tile
+ * drawn before it, and left the next draws on player 1's scissor. RT64 treats a fill spanning the
+ * frame as wide, so it really cleared the whole widened window. It fired whenever player 1's
+ * camera was in an interior chunk (the switches below read player 1's chunk): Japes 8/9/12/16
+ * (chunk 8 is the bananaport-4 tunnel), Aztec 0/1/3/6/8/10, Fungi 12-17, Japes Mountain and
+ * Training Grounds always, and a type-3 transition. Likely the "half screen black" and part of
+ * the "Japes tunnel goes dark" items (vis-viewport-8070770c-fullscreen-clear,
+ * web-skybox-p1-chunk-fullscreen-fill).
+ * In Adventure splitscreen the 8062C29C patch now blacks this tile's whole widened area before
+ * the sky pass (ss_barrel_backdrop), which is exactly this fill restricted to one tile. So the
+ * fill is skipped, and only the state vanilla leaves behind is kept: render mode, cycle type, and
+ * a scissor - this tile's, not player 1's. Every caller of 8070770C is the 80707980 below (all six
+ * jal sites are in its dead recompiled body, funcs_55.c), so no patch of 8070770C is needed.
+ * Single player and Kong Battle call the vanilla function. */
+extern u8 D_global_asm_80750AB4;
+static Gfx *ss_interior_backdrop(Gfx *dl, s16 tile) {
+    /* Skip the fill only where the 8062C29C pre-fill replaces it: Adventure splitscreen with 2+
+     * viewports in the loop. During full-screen dialogue the loop draws ONE viewport (AB4 == 1,
+     * the union rect) with no pre-fill, so vanilla's fill must run, or nothing clears the colour
+     * buffer that frame and the dialogue view smears (2026-11-28 fix review,
+     * render-interior-backdrop-no-clear-when-ab4-1). Same predicate as ss_lockdown_per_frame. */
+    if (!((D_global_asm_80750AB4 >= 2) && ss_adventure_splitscreen())) {
+        return func_global_asm_8070770C(dl);
+    }
+    gDPPipeSync(dl++);
+    gDPSetRenderMode(dl++, G_RM_NOOP, G_RM_NOOP2);
+    gDPSetScissor(dl++, G_SC_NON_INTERLACE,
+        character_change_array[tile].unk270[0],
+        character_change_array[tile].unk270[1],
+        character_change_array[tile].unk270[2],
+        character_change_array[tile].unk270[3]);
+    gDPSetCycleType(dl++, G_CYC_1CYCLE);
+    return dl;
+}
 
 // @recomp: Skybox manager
+/* @recomp: Splitscreen (2026-11-28) - this runs once per tile, with arg4 = the tile (8070835C is
+ * called with cc_player_index), but its sky choice read PLAYER 1's camera chunk
+ * (character_change_array->chunk) and player 1's state (gPlayerPointer->unk12C) for every tile.
+ * In Adventure splitscreen ss_cc / ss_pl are this tile's own; elsewhere they are exactly what the
+ * code read before (arg4 is 0 in single player). The sun/moon sprite 80705F5C projects from player
+ * 1's camera and loads player 1's viewport (806FEDB0(dl, 0)), so in splitscreen it is drawn only in
+ * player 1's tile. Drawn in every tile, it stacked N copies there, and its viewport load broke the
+ * other tiles' world draw; 8062C29C now also re-asserts each tile's viewport after this pass.
+ * Players 2-4 therefore see no sun or moon (a per-player sun would need 80705F5C's two hard-coded
+ * player-0 arguments changed, one of them in a jal delay slot). */
 RECOMP_PATCH Gfx* func_global_asm_80707980(Gfx* dl, f32 arg1, f32 arg2, Mtx *arg3, s16 arg4) {
     f32 temp_f0;
     f32 var_f2;
@@ -1042,10 +1091,14 @@ RECOMP_PATCH Gfx* func_global_asm_80707980(Gfx* dl, f32 arg1, f32 arg2, Mtx *arg
     f64 temp_f12;
     s16 temp_v0;
     s32 var_v0;
+    u8 ss_split = ss_adventure_splitscreen();
+    CharacterChange *ss_cc = ss_split ? &character_change_array[arg4] : character_change_array;
+    Actor *ss_pl = (ss_split && (ss_cc->playerPointer != NULL)) ? ss_cc->playerPointer : gPlayerPointer;
+    u8 ss_sun = !ss_split || (arg4 == 0);
 
     gDPPipeSync(dl++);
     if ((loading_zone_transition_speed != 0.0f) && (loading_zone_transition_type == 3)) {
-        dl = func_global_asm_8070770C(dl);
+        dl = ss_interior_backdrop(dl, arg4);
     }
     switch (current_map) {
         case MAP_FUNGI_DOGADON:
@@ -1073,14 +1126,14 @@ RECOMP_PATCH Gfx* func_global_asm_80707980(Gfx* dl, f32 arg1, f32 arg2, Mtx *arg
             dl = func_global_asm_807069A4(dl, arg1, arg2, 0x2E, 320.0f, 240.0f);
             break;
         case MAP_AZTEC:
-            switch (character_change_array->chunk) {
+            switch (ss_cc->chunk) {
                 case 0:
                 case 1:
                 case 3:
                 case 6:
                 case 8:
                 case 10:
-                    dl = func_global_asm_8070770C(dl);
+                    dl = ss_interior_backdrop(dl, arg4);
                     break;
                 default:
                     func_global_asm_80705C00(0x3E8, 0x4E20, 0U);
@@ -1089,10 +1142,10 @@ RECOMP_PATCH Gfx* func_global_asm_80707980(Gfx* dl, f32 arg1, f32 arg2, Mtx *arg
             }
             break;
         case MAP_GALLEON:
-            temp_v0 = character_change_array->chunk;
+            temp_v0 = ss_cc->chunk;
             // @recomp: Change chunk checks
             // if (((temp_v0 != 7) && (temp_v0 != 6) && (temp_v0 != 8) && (temp_v0 != 0)) || (D_global_asm_807FD800 != 0)) {
-                if ((gPlayerPointer->unk12C == 9) || (gPlayerPointer->unk12C == 0xB) || (gPlayerPointer->unk12C == 3)) {
+                if ((ss_pl->unk12C == 9) || (ss_pl->unk12C == 0xB) || (ss_pl->unk12C == 3)) {
                     var_v0 = 1;
                 } else {
                     var_v0 = 0;
@@ -1105,18 +1158,18 @@ RECOMP_PATCH Gfx* func_global_asm_80707980(Gfx* dl, f32 arg1, f32 arg2, Mtx *arg
             dl = func_global_asm_80704B20(dl, arg1, arg2, arg3, 0, 0, 0, -1, 0.0f);
             break;
         case MAP_JAPES_MOUNTAIN:
-            dl = func_global_asm_8070770C(dl);
+            dl = ss_interior_backdrop(dl, arg4);
             break;
         case MAP_TRAINING_GROUNDS:
-            dl = func_global_asm_8070770C(dl);
+            dl = ss_interior_backdrop(dl, arg4);
             break;
         case MAP_JAPES:
-            switch (character_change_array->chunk) {
+            switch (ss_cc->chunk) {
             case 8:
             case 9:
             case 12:
             case 16:
-                dl = func_global_asm_8070770C(dl);
+                dl = ss_interior_backdrop(dl, arg4);
                 break;
             case 11:
             case 14:
@@ -1131,15 +1184,15 @@ RECOMP_PATCH Gfx* func_global_asm_80707980(Gfx* dl, f32 arg1, f32 arg2, Mtx *arg
             break;
         case MAP_JAPES_ARMY_DILLO:
             dl = func_global_asm_80704B20(dl, arg1, arg2, arg3, 3, 3, 1, -1, 0.0f);
-            dl = func_global_asm_80705F5C(dl, 0, 0x7D00, 0);
+            if (ss_sun) { dl = func_global_asm_80705F5C(dl, 0, 0x7D00, 0); }
             break;
         case MAP_FUNGI:
-            if ((character_change_array->chunk >= 0xC) && (character_change_array->chunk < 0x12)) {
-                dl = func_global_asm_8070770C(dl);
+            if ((ss_cc->chunk >= 0xC) && (ss_cc->chunk < 0x12)) {
+                dl = ss_interior_backdrop(dl, arg4);
             } else {
                 func_global_asm_80705C00(0, 0x5DC0, 1U);
                 dl = func_global_asm_80704B20(dl, arg1, arg2, arg3, 2, 2, 1, -1, 0.0f);
-                dl = func_global_asm_80705F5C(dl, 0, 0x5DC0, 1);
+                if (ss_sun) { dl = func_global_asm_80705F5C(dl, 0, 0x5DC0, 1); }
             }
             break;
         case MAP_FUNGI_MINECART:
@@ -1175,11 +1228,11 @@ RECOMP_PATCH Gfx* func_global_asm_80707980(Gfx* dl, f32 arg1, f32 arg2, Mtx *arg
             break;
         case MAP_GALLEON_PUFFTOSS:
             dl = func_global_asm_80704B20(dl, arg1, arg2, arg3, 6, 6, 1, -1, 0.0f);
-            dl = func_global_asm_80705F5C(dl, 0xC8, 0x4268, 0);
+            if (ss_sun) { dl = func_global_asm_80705F5C(dl, 0xC8, 0x4268, 0); }
             break;
         case MAP_CASTLE:
             dl = func_global_asm_80704B20(dl, arg1, arg2, arg3, 6, 6, 1, -1, 0.0f);
-            dl = func_global_asm_80705F5C(dl, 0x3E8, 0x2EE0, 0);
+            if (ss_sun) { dl = func_global_asm_80705F5C(dl, 0x3E8, 0x2EE0, 0); }
             break;
         case MAP_KLUMSY_ENDING:
             func_global_asm_80705C00(0x8FC, 0x1388, 0U);
@@ -1194,7 +1247,7 @@ RECOMP_PATCH Gfx* func_global_asm_80707980(Gfx* dl, f32 arg1, f32 arg2, Mtx *arg
         case MAP_MAIN_MENU:
             func_global_asm_80705C00(0x8FC, 0x1388, 1U);
             dl = func_global_asm_80704B20(dl, arg1, arg2, arg3, 7, 6, 0, -1, D_global_asm_80754CE8);
-            dl = func_global_asm_80705F5C(dl, 0xC8, 0x2EE0, 2);
+            if (ss_sun) { dl = func_global_asm_80705F5C(dl, 0xC8, 0x2EE0, 2); }
             break;
             
         default:

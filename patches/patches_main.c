@@ -407,6 +407,8 @@ extern Mtx D_2000180;
 Gfx* func_global_asm_8062CA70(Gfx* dl, s32 arg1, s32 arg2, f32 arg3, f32 arg4, f32 arg5, s32 arg6);
 Gfx* ss_seg2_per_viewport(Gfx* dl); /* patches_ui.c */
 Gfx* ss_barrel_backdrop(Gfx* dl, u8 p); /* patches_ui.c */
+Gfx* ss_tile_span_begin(Gfx* dl, s16 x0, s16 x1); /* patches_ui.c */
+Gfx* ss_tile_span_end(Gfx* dl); /* patches_ui.c */
 extern int gameIsInAdventureMode(void);
 int ss_adventure_splitscreen(void); /* patches_ui.c - Adventure splitscreen, Kong Battle excluded */
 
@@ -439,7 +441,9 @@ static u32 ss_viewport_draw_flags(void) {
     u8 any_in = 0;
     u8 me_in = 0;
 
-    if ((cc_number_of_players < 2) || (character_change_array == NULL)) {
+    /* Adventure splitscreen only (2026-11-28 fix review, render-sky-flags-wrapper-not-adventure-gated):
+     * Kong Battle always gets the live value, whatever any player's control state. */
+    if ((cc_number_of_players < 2) || (character_change_array == NULL) || !ss_adventure_splitscreen()) {
         return global_properties_bitfield;
     }
     for (i = 0; i < cc_number_of_players; i++) {
@@ -512,12 +516,22 @@ RECOMP_PATCH Gfx *func_global_asm_8062C29C(Gfx *dl, f32 arg1, f32 arg2, f32 arg3
      * before the full-screen passes set their own viewport. Adventure only (Kong Battle keeps its
      * 4:3 tiles and its HUD layout), and not when one full-screen view is up (AB4 == 1). */
     if ((D_global_asm_80750AB4 >= 2) && ss_adventure_splitscreen()) {
-        /* @recomp: Splitscreen - a Tag Barrel occupant's tile has no world to cover its widened
-         * margins; black them first (ss_barrel_backdrop, patches_ui.c). */
-        Actor *ss_pl = character_change_array[cc_player_index].playerPointer;
-        if ((ss_pl != NULL) && (ss_pl->control_state == SS_CS_TAG_BARREL)) {
-            dl = ss_barrel_backdrop(dl, cc_player_index);
-        }
+        /* @recomp: Splitscreen - black the WHOLE widened tile first (ss_barrel_backdrop,
+         * patches_ui.c), for every tile, not only a Tag Barrel occupant's (2026-11-28).
+         * The skybox manager's per-tile backdrop (its default fill) is a FILL rectangle in the
+         * tile's 4:3 coordinates, and RT64 maps a rectangle that does not span the frame into the
+         * tile's 4:3 band (rt64_framebuffer_renderer.cpp:1542-1554). Its other backdrop, the
+         * interior fill 8070770C (black, 0x00010001), filled the WHOLE window; it is now skipped
+         * here, because this pre-fill is the same black restricted to one tile
+         * (ss_interior_backdrop, patches_framebuffer.c). The TILED viewport, by contrast, widens
+         * the 3D across the tile. In 3P (bottom tiles) and 4P (all tiles), any widened margin no
+         * geometry covered - voids, far plane, sky-less interiors, minigames, the barrel - kept
+         * the previous frame's pixels: the stale, smeared strips the user reported as "other image
+         * artifacting". The barrel screenshot (x~195-792 px of a ~1584 px window) is exactly that
+         * band. One anchored fill per tile clears the margins. Maps whose backdrop is a colour
+         * (Barrel Blast, Bloopers) get black margins instead of that colour. Found by the
+         * 2026-11-28 visual audit (vis-viewport-backdrop-fill-compressed). */
+        dl = ss_barrel_backdrop(dl, cc_player_index);
         gEXSetViewportAlign(dl++, G_EX_ORIGIN_TILED, 0, 0);
     }
     gSPViewport(dl++, osVirtualToPhysical(&character_change_array[cc_player_index].unk250[D_global_asm_807444FC]));
@@ -525,7 +539,37 @@ RECOMP_PATCH Gfx *func_global_asm_8062C29C(Gfx *dl, f32 arg1, f32 arg2, f32 arg3
     gSPLookAt(dl++, osVirtualToPhysical(&character_change_array[cc_player_index].unk190[D_global_asm_807444FC]));
     func_global_asm_80658E58(character_change_array[cc_player_index].unk270[0], character_change_array[cc_player_index].unk270[1], character_change_array[cc_player_index].unk270[2], character_change_array[cc_player_index].unk270[3]);
     dl = func_global_asm_8065919C(dl);
-    dl = func_global_asm_8070835C(dl, cc_player_index);
+    /* @recomp: Splitscreen - the sky pass gets this viewport's draw flags too (2026-11-28).
+     * 8070835C picks sky vs. a black fill from global_properties_bitfield & 0x10, which a Tag
+     * Barrel clears (patches_main.c ss_viewport_draw_flags), so while ANY player was in a barrel
+     * every other player's sky turned into a 4:3 black fill with stale widened strips. Same per-
+     * viewport value the map draw below already gets; the global is restored straight after.
+     * ss_viewport_draw_flags only latches when nobody is in a barrel, from the live value, so
+     * calling it twice per viewport is harmless (vis-shared-barrel-kills-sky-all-viewports). */
+    {
+        u32 ss_gpb = global_properties_bitfield;
+        global_properties_bitfield = ss_viewport_draw_flags();
+        dl = func_global_asm_8070835C(dl, cc_player_index);
+        global_properties_bitfield = ss_gpb;
+    }
+    /* @recomp: Splitscreen - re-assert THIS tile's viewport and scissor after the sky pass
+     * (2026-11-28). The sky can load another viewport and leave it loaded: the sun/moon sprite
+     * 80705F5C calls 806FEDB0(dl, 0) = PLAYER 1's viewport and scissor (code_103AB0.c:569-603,
+     * RecompiledFuncs 0x80706308), and the interior fill 8070770C ends on player 1's scissor
+     * (code_103AB0.c:707-714). Nothing restored them before the world draw below. RT64 clips each
+     * triangle to the current viewport, so in tiles 2-4 the map and actors were clipped away, or
+     * drawn into player 1's tile. That happened only while the sun was in player 1's view (Fungi,
+     * Castle, Army Dillo, Puftoss), or while player 1 stood in an interior chunk: the "sometimes"
+     * in the user's report. Sprite helpers can also reset the viewport alignment to NONE (popHUD,
+     * ss_hud_anchor_end), so TILED is set again first, or the restored viewport would lose
+     * widescreen. Found by two agents independently (vis-viewport-80705f5c-sun-loads-p1-viewport,
+     * web-sun-sprite-retargets-viewport-to-p1). */
+    if ((D_global_asm_80750AB4 >= 2) && ss_adventure_splitscreen()) {
+        gDPPipeSync(dl++);
+        gEXSetViewportAlign(dl++, G_EX_ORIGIN_TILED, 0, 0);
+        gSPViewport(dl++, osVirtualToPhysical(&character_change_array[cc_player_index].unk250[D_global_asm_807444FC]));
+        gDPSetScissorFrac(dl++, G_SC_NON_INTERLACE, character_change_array[cc_player_index].unk270[0] * 4.0f, character_change_array[cc_player_index].unk270[1] * 4.0f, character_change_array[cc_player_index].unk270[2] * 4.0f, character_change_array[cc_player_index].unk270[3] * 4.0f);
+    }
     gSPMatrix(dl++, osVirtualToPhysical(&character_change_array[cc_player_index].unk88[D_global_asm_807444FC]), G_MTX_NOPUSH | G_MTX_LOAD | G_MTX_PROJECTION);
     gSPMatrix(dl++, osVirtualToPhysical(&character_change_array[cc_player_index].unk8[D_global_asm_807444FC]), G_MTX_NOPUSH | G_MTX_MUL | G_MTX_PROJECTION);
     gSPMatrix(dl++, &D_2000180, G_MTX_NOPUSH | G_MTX_LOAD | G_MTX_MODELVIEW);
@@ -1023,12 +1067,26 @@ RECOMP_PATCH Gfx *func_global_asm_80701CA0(Gfx *dl) {
                         gSPMatrix(dl++, &D_2000080, G_MTX_NOPUSH | G_MTX_LOAD | G_MTX_PROJECTION);
                         gSPMatrix(dl++, &D_2000180, G_MTX_NOPUSH | G_MTX_LOAD | G_MTX_MODELVIEW);
                         //@recomp: Used to be a verts-based draw, now is just fillrect
+                        /* @recomp: Splitscreen - tint the WHOLE widened tile (2026-11-28). A
+                         * half-width rectangle never spans the frame's scissor, so RT64 mapped it
+                         * into the tile's 4:3 band: a player underwater in a 3P bottom tile or any
+                         * 4P tile got blue only in the centre, with hard vertical edges and
+                         * untinted strips (vis-viewport-underwater-tint-band). ss_tile_span_begin
+                         * (patches_ui.c) anchors it to the tile's edges; the scissor set above is
+                         * restored after. */
+                        if (ss_adventure_splitscreen()) {
+                            dl = ss_tile_span_begin(dl, character_change_array[i].unk270[0], character_change_array[i].unk270[2]);
+                        }
                         gDPFillRectangle(dl++,
                             character_change_array[i].unk270[0],
                             character_change_array[i].unk270[1],
                             character_change_array[i].unk270[2],
                             character_change_array[i].unk270[3]
                         );
+                        if (ss_adventure_splitscreen()) {
+                            dl = ss_tile_span_end(dl);
+                            gDPSetScissor(dl++, G_SC_NON_INTERLACE, gScissorUpLX, gScissorUpLY, gScissorLowerRightX, gScissorLowerRightY);
+                        }
                         gDPPipeSync(dl++);
                     }
                     character_change_array[i].unk2E8 = camera_paad->unkFA;

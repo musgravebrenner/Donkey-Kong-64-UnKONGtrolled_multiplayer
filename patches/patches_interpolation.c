@@ -114,6 +114,8 @@ Gfx *handle_interpolation(Gfx * dl, interpolationIDs id, u8 decrement) {
  * restored so the non-target camera cannot eat the target camera's snap. The scope retires
  * itself when the cutscene ends or any later cutscene spawns a new controller
  * (D_global_asm_807F5D0C changes). Gated on cc_number_of_players >= 2. */
+int ss_adventure_splitscreen(void); /* patches_ui.c - Adventure splitscreen, Kong Battle excluded */
+
 Actor *ss_cs_cam = NULL;
 Actor *ss_cs_ctrl = NULL;
 static u8 ss_cs_reenter = 0;
@@ -212,7 +214,21 @@ RECOMP_PATCH void func_global_asm_8061DBD4(Actor* arg0, f32* arg1, f32* arg2, f3
                     return;
                 } else {
                     if (temp_v0->control_state == 0x42) {
-                        if ((extra_player_info_pointer->unkBC != 0x11) && (extra_player_info_pointer->unkBC != 0x60) && (extra_player_info_pointer->unkBC != 0x49)) {
+                        /* @recomp: Splitscreen - the camera ticks in actor context, where
+                         * extra_player_info_pointer is whichever player ticked last, so player k's
+                         * camera froze or not on player N's unkBC (2026-11-24 sweep,
+                         * camera:cam-state42-stale-paad). In single player it is the only player's
+                         * PaaD, i.e. the camera owner's: use the owner's, CaaD->unkFB (the owner
+                         * rule of ss_camera_owner, sound_options_patches.c; unk0 is only the
+                         * focus). Kong Battle keeps the vanilla read. */
+                        PlayerAdditionalActorData *ss_paad = extra_player_info_pointer;
+                        if (ss_adventure_splitscreen() && (character_change_array != NULL) &&
+                            (AAD->unkFB < cc_number_of_players) &&
+                            character_change_array[AAD->unkFB].does_player_exist &&
+                            (character_change_array[AAD->unkFB].playerPointer != NULL)) {
+                            ss_paad = character_change_array[AAD->unkFB].playerPointer->PaaD;
+                        }
+                        if ((ss_paad->unkBC != 0x11) && (ss_paad->unkBC != 0x60) && (ss_paad->unkBC != 0x49)) {
                             return;
                         }
                     }

@@ -83,6 +83,17 @@ def mtime(path):
     return os.path.getmtime(path) if os.path.exists(path) else 0.0
 
 
+def submodule_changed_files(repo, sub):
+    """The files a submodule's working tree changes against its commit: the splitscreen edits
+    kept in engine-patches/*.patch. Walking the whole submodule (RmlUi included) would be slow."""
+    try:
+        out = subprocess.run(["git", "-C", os.path.join(repo, sub), "diff", "--name-only"],
+                             capture_output=True, text=True, timeout=60).stdout
+    except (OSError, subprocess.SubprocessError):
+        return []
+    return [os.path.join(repo, sub, line.strip()) for line in out.splitlines() if line.strip()]
+
+
 def game_running():
     """True if DK64Recompiled appears to be running. Used only to refuse a
     deploy - never to terminate anything."""
@@ -135,8 +146,13 @@ def main():
     # us.toml newer than the generated sources means N64Recomp must re-run;
     # this is the check whose absence has burned us before.
     need_recomp = mtime(us_toml) > newest([gen_dir])
+    # include/, CMakeLists.txt and the patched RecompFrontend files build into the exe too.
+    # Until 2026-12-13 only src/, patches/ and RecompiledFuncs/ were checked, so a change to a
+    # header or to the submodule (autotest.h, the APP_FOLDER_PATH and dbg_flush patches) left the
+    # engine reported up to date.
     engine_src = [os.path.join(repo, "src"), os.path.join(repo, "patches"),
-                  gen_dir]
+                  os.path.join(repo, "include"), os.path.join(repo, "CMakeLists.txt"),
+                  gen_dir] + submodule_changed_files(repo, "lib/RecompFrontend")
     need_engine = newest(engine_src) > mtime(exe) or need_recomp
     mod_src = [os.path.join(moddir, "src"), os.path.join(moddir, "mod.toml"),
                os.path.join(moddir, "mod.ld")]
@@ -177,6 +193,25 @@ def main():
         return 3
 
     print()
+    # A RECOMP_PATCH must reproduce its vanilla body exactly, and one of the patched functions
+    # runs for every actor every frame - a dropped statement there breaks the whole game with no
+    # diagnostic. Verify before building rather than after play-testing. This runs for an ENGINE
+    # rebuild as well as a mod one: most registered patches live in patches/*.c, which build into
+    # the engine. Until 2026-11-28 it ran only when the mod was stale, so an engine-only rebuild
+    # (a patches_ui.c change on its own) skipped the check without saying so.
+    if need_engine or need_mod:
+        print("verifying patched function bodies against the decomp ...")
+        verifier = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                "ss_verify_patch.py")
+        r = subprocess.run([sys.executable, verifier], cwd=repo)
+        if r.returncode != 0:
+            print("PATCH VERIFICATION FAILED - refusing to build.",
+                  file=sys.stderr)
+            print("Fix the mismatch above, or wrap added code in "
+                  "/* SS-INSTR BEGIN */ ... /* SS-INSTR END */.", file=sys.stderr)
+            return 1
+        print()
+
     if need_recomp:
         print("regenerating RecompiledFuncs from us.toml ...")
         run([recomp_tool, "us.toml"], repo, "N64Recomp")
@@ -192,21 +227,7 @@ def main():
         run([bat], repo, "engine build")
 
     if need_mod:
-        # A RECOMP_PATCH must reproduce its vanilla body exactly, and one of the
-        # patched functions runs for every actor every frame - a dropped
-        # statement there breaks the whole game with no diagnostic. Verify
-        # before building rather than after play-testing.
-        print("verifying patched function bodies against the decomp ...")
-        verifier = os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                                "ss_verify_patch.py")
-        r = subprocess.run([sys.executable, verifier], cwd=repo)
-        if r.returncode != 0:
-            print("PATCH VERIFICATION FAILED - refusing to build.",
-                  file=sys.stderr)
-            print("Fix the mismatch above, or wrap added code in "
-                  "/* SS-INSTR BEGIN */ ... /* SS-INSTR END */.", file=sys.stderr)
-            return 1
-        print()
+        # (Patch verification already ran above, before any build.)
         print("building the mod ...")
         cc = os.path.join(repo, LLVM_BIN, "clang.exe")
         ld = os.path.join(repo, LLVM_BIN, "ld.lld.exe")

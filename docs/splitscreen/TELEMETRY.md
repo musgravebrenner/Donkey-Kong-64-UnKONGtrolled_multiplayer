@@ -42,9 +42,16 @@ timelines, which is what turns "something is wrong" into "player 2 specifically 
 | `INVOK` | a violated invariant recovers | `id` |
 | `DIVERGE` | a must-match field differs across players | `field p0 pn` |
 | `padwarp` | **engine-side**, per pad-warp emission | `prop chosen strong via linked` |
+| `padwarp_also` | **engine-side**, a bananaport warp (type 5) also handed to another player in the chosen player's tier, e.g. two Kongs on one pad. First 32 per map | `prop` (`p=` the extra recipient) |
+| `propaction` | **engine-side**, a prop script's `setAction` (execution `0x19`, hardcoded to player 1) re-addressed to the player standing on the prop (`ss_prop_action_player`). First 32 per session. On Troff 'n' Scoff: the feeding pose of players 2-4 | `prop` (`p=` the player who gets the action) |
+| `bparm` | **engine-side**, a bananaport armed by its partner still arming that partner for the player standing on it (`ss_bp_arm_override`). First 16 per map. Expect it whenever both pads of a pair are occupied | `slot` (the partner's slot in `D_807F6240`) |
 | `propblock` | **engine-side**, once per object per map: the conditions gating a `0x49` block | `prop n c<i>op c<i>a` |
+| `input` | **engine-side**, whenever a player's held buttons change or the stick crosses into another coarse bucket (`ss_record_inputs`, from the poll-exit hook). The human-session recorder: read it next to `state` to see which input produced which control state | `btn` (names: `A B Z S du dd dl dr L R cu cd cl cr`, `-` none) `stick` (`N`..`NW` + `1` walk / `2` run, `0` dead zone) `sx sy` (raw) `cs csp` (start of frame) `gm` (`game_mode_copy`) `ot` (`object_timer`, zeroed per map) |
+| `pvp_drop` | **engine-side**, each time a player-on-player hurt is dropped in Adventure co-op (`ss_drop_player_hit`, the `80679DC4` entry hook). `p=` is the victim. Capped at 32 per session. Expect one per pair of Kongs on arrival, since everyone spawns stacked | `src n` |
 | `padfill` / `padsee` | a player's pad record changes, keyed on **(occ, type)** | `occ type` |
 | `warpgo` | a player enters a warp state | `ccidx action` (`0x1C` bananaport, `0x1E` Kong Battle pad) |
+| `recleak` | something wrote player p's own progress record (records 1-3, `character_progress`) since last frame. The per-frame copy from record 0 is about to discard it. Should never appear: each line names a per-player writer that still needs pointing at record 0. Capped at 64 per session | `off` (byte offset in `character_progress`; `/0x5E` = Kong, `%0x5E` = field) `was now n` (halfwords differing) |
+| `recshare` | the per-frame record copy (`ss_coop_progress_share`) arms, i.e. once per stretch of Adventure co-op. The liveness proof for `recleak`: `check` reports NO DATA rather than PASS for `recleak` without it | — |
 
 `padwarp` is the one record emitted from the **engine**, not the mod — by `ss_log_padwarp` in
 `src/game/recomp_api.cpp`, called from the `us.toml` identity hook. The mod's frame counter is not
@@ -94,13 +101,13 @@ readable — add new ones, never renumber.
 | 1 | `PTR_NULL` | an active player has no Actor | player / 0 |
 | 2 | `PTR_ALIAS` | two players share one Actor | other player / actor addr |
 | 3 | `KONG_ALIAS` | two players are the same Kong *in Adventure* | other player / kong id |
-| 4 | `PAD_SHARED` | two players locked to the same pad id | other player / pad id |
+| 4 | `PAD_SHARED` | two players locked to the same pad id **while more than 120 apart** on x or z (since 2026-12-18: two Kongs standing on one bananaport is legal) | other player / pad id |
 | 5 | `MELON_PARITY` | melon capacity differs across players | p0 melons / this player's |
-| 6 | `STUCK` | position frozen ≥ `SS_STUCK_FRAMES` outside a cutscene | frames still / control_state |
-| 7 | `COUNT_HOST` | game count disagrees with host controller count | committed / host |
+| 6 | `STUCK` | position frozen ≥ `SS_STUCK_FRAMES` outside a cutscene **while the stick is pushed** (since 2026-12-18) | frames still / control_state |
+| 7 | `COUNT_HOST` | game count disagrees with host controller count, in Adventure mode only (menus are single player by design; gated 2026-12-13) | committed / host |
 | 8 | `GPLAYER_P0` | `gPlayerPointer` drifted off player 0 | gPlayerPointer / p0 actor |
 | 9 | `EXIST_GAP` | slot below the player count does not exist | player / count |
-| 10 | `CS_STALL` | `control_state_progress` frozen mid-action | control_state / progress |
+| 10 | `CS_STALL` | `control_state_progress` frozen mid-action; the resting states `0x0C` standing, `0x0D` moving, `0x57`/`0x58` swimming are exempt (since 2026-12-18) | control_state / progress |
 
 Notes on the ones with subtleties:
 
@@ -109,7 +116,11 @@ Notes on the ones with subtleties:
   character select, so checking it everywhere produces false positives.
 - **`STUCK`** and **`CS_STALL`** are suppressed during cutscenes, where standing still is correct.
   They measure across invariant sweeps, not across single frames, because a walking Kong looks still
-  on most individual frames.
+  on most individual frames. Until 2026-12-18 both fired on any Kong left standing, and CS_STALL also
+  on a Kong running steadily (an idle autotest player, the user's run through Japes, a pause before
+  a boss). STUCK now counts only sweeps where that player's stick is outside the 16-unit dead zone:
+  "trying to move and not moving". CS_STALL skips the resting states. Logs from before then
+  carry those false positives.
 - **`GPLAYER_P0`** is expected to *pass* — `gPlayerPointer` is supposed to be player 1 forever. It
   is a tripwire against reintroducing the reverted central fix.
 

@@ -1,5 +1,5 @@
 diff --git a/recompinput/include/recompinput/input_state.h b/recompinput/include/recompinput/input_state.h
-index 1961e29..25e32b8 100644
+index 1961e29..908fdbf 100644
 --- a/recompinput/include/recompinput/input_state.h
 +++ b/recompinput/include/recompinput/input_state.h
 @@ -1,6 +1,7 @@
@@ -10,7 +10,7 @@ index 1961e29..25e32b8 100644
  
  // disable warning: '/*' within block comment [-Wcomment] for GamepadMotion.hpp
  #pragma GCC diagnostic push
-@@ -12,6 +13,30 @@
+@@ -12,6 +13,34 @@
  #include "recompinput/recompinput.h"
  
  namespace recompinput {
@@ -37,11 +37,15 @@ index 1961e29..25e32b8 100644
 +    void dbg_start_logging();      // call once from main(), on the main thread
 +    void dbg_log(const char* fmt, ...);  // safe only off the game thread
 +    void dbg_log_putc(char c);     // game-thread safe: lock-free ring push
++    /* Drains the ring to the file now instead of at the logger thread's next 100 ms tick. For a
++     * host thread about to end the process (the autotest watchdog, src/game/autotest.cpp), so
++     * the last records survive. Safe only off the game thread: it does stdio. */
++    void dbg_flush();
 +
      struct ControllerState {
          SDL_GameController* controller;
          std::array<float, 3> latest_accelerometer;
-@@ -44,6 +69,7 @@ namespace recompinput {
+@@ -44,6 +73,7 @@ namespace recompinput {
      bool all_input_disabled();
      ControllerState &get_controller_state(SDL_JoystickID joystick_id);
      SDL_GameController *get_controller_from_joystick_id(SDL_JoystickID joystick_id);
@@ -50,10 +54,10 @@ index 1961e29..25e32b8 100644
      void remove_controller_state(SDL_JoystickID joystick_id);
      void add_rotation_deltas(SDL_JoystickID joystick_id, float rot_x, float rot_y);
 diff --git a/recompinput/include/recompinput/players.h b/recompinput/include/recompinput/players.h
-index 6c59b61..75db885 100644
+index 6c59b61..ad31307 100644
 --- a/recompinput/include/recompinput/players.h
 +++ b/recompinput/include/recompinput/players.h
-@@ -26,6 +26,42 @@ namespace recompinput {
+@@ -26,6 +26,51 @@ namespace recompinput {
          bool get_player_is_assigned(int player_index, bool temp_player = false);
          bool has_enough_players_assigned();
          InputDevice get_player_input_device(int player_index, bool temp_player = false);
@@ -66,6 +70,15 @@ index 6c59b61..75db885 100644
 +         * press a button on each controller first. Passing count<=1 just
 +         * re-enables single-player mode instead. */
 +        void auto_assign_first_n_controllers(size_t count);
++
++        /* A controller came or went mid-session (DK64 fork). Keeps every surviving
++         * controller on its own slot: a slot whose controller has gone stays assigned
++         * but idle, and a newly connected, non-benched controller fills the first idle
++         * slot below `count` (or a new slot, if fewer than `count` exist). Never
++         * re-enters single-player mode and never shifts slots, unlike
++         * auto_assign_first_n_controllers(). No-op under a manual assignment or in
++         * single-player mode. */
++        void refresh_assignment_in_place(size_t count);
 +
 +        /* True once the player has committed an assignment through the Assign
 +         * Players UI. While true, auto_assign_first_n_controllers() is a no-op,
@@ -97,7 +110,7 @@ index 6c59b61..75db885 100644
  
      namespace playerassignment {
 diff --git a/recompinput/src/input_state.cpp b/recompinput/src/input_state.cpp
-index 03ed871..4cb9d8c 100644
+index 03ed871..e3c6526 100644
 --- a/recompinput/src/input_state.cpp
 +++ b/recompinput/src/input_state.cpp
 @@ -1,7 +1,13 @@
@@ -114,7 +127,7 @@ index 03ed871..4cb9d8c 100644
  
  #include "recompinput/recompinput.h"
  #include "recompinput/input_state.h"
-@@ -14,6 +20,187 @@ using namespace recompinput;
+@@ -14,6 +20,191 @@ using namespace recompinput;
  template <typename T>
  using InputArray = std::array<T, max_num_players_supported>;
  
@@ -226,6 +239,31 @@ index 03ed871..4cb9d8c 100644
 +    dbg_ring[pos & (dbg_ring_size - 1)] = c;
 +}
 +
++/* The logger thread's drain, shared with the autotest watchdog (src/game/autotest.cpp), which
++ * calls it just before ending the process so the run's last records reach the file. */
++void recompinput::dbg_flush() {
++    std::lock_guard lock{ dbg_mutex };
++    size_t write_pos = dbg_ring_write.load(std::memory_order_relaxed);
++    if (write_pos == dbg_ring_read) {
++        return;
++    }
++    FILE* f = dbg_file();
++    if (f == nullptr) {
++        dbg_ring_read = write_pos;
++        return;
++    }
++    // If the producer lapped us, skip the lost span.
++    if (write_pos - dbg_ring_read > dbg_ring_size) {
++        dbg_ring_read = write_pos - dbg_ring_size;
++        fputs("\n[dbglog] ...ring buffer overran, output lost...\n", f);
++    }
++    while (dbg_ring_read != write_pos) {
++        fputc(dbg_ring[dbg_ring_read & (dbg_ring_size - 1)], f);
++        dbg_ring_read++;
++    }
++    fflush(f);
++}
++
 +void recompinput::dbg_start_logging() {
 +    static bool started = false;
 +    if (started) {
@@ -241,28 +279,7 @@ index 03ed871..4cb9d8c 100644
 +        uint32_t tick = 0;
 +        for (;;) {
 +            /* Drain whatever the game thread has pushed. */
-+            {
-+                std::lock_guard lock{ dbg_mutex };
-+                size_t write_pos = dbg_ring_write.load(std::memory_order_relaxed);
-+                if (write_pos != dbg_ring_read) {
-+                    FILE* f = dbg_file();
-+                    if (f == nullptr) {
-+                        dbg_ring_read = write_pos;
-+                    }
-+                    else {
-+                        // If the producer lapped us, skip the lost span.
-+                        if (write_pos - dbg_ring_read > dbg_ring_size) {
-+                            dbg_ring_read = write_pos - dbg_ring_size;
-+                            fputs("\n[dbglog] ...ring buffer overran, output lost...\n", f);
-+                        }
-+                        while (dbg_ring_read != write_pos) {
-+                            fputc(dbg_ring[dbg_ring_read & (dbg_ring_size - 1)], f);
-+                            dbg_ring_read++;
-+                        }
-+                        fflush(f);
-+                    }
-+                }
-+            }
++            recompinput::dbg_flush();
 +
 +            /* Periodic input-state snapshot, roughly every 2 seconds. */
 +            if ((tick % 20) == 0) {
@@ -302,7 +319,7 @@ index 03ed871..4cb9d8c 100644
  static struct {
      const Uint8* keys = nullptr;
      SDL_Keymod keymod = SDL_Keymod::KMOD_NONE;
-@@ -66,6 +253,11 @@ void recompinput::poll_inputs() {
+@@ -66,6 +257,11 @@ void recompinput::poll_inputs() {
          InputState.mouse_delta = InputState.pending_mouse_delta;
          InputState.pending_mouse_delta = { 0.0f, 0.0f };
      }
@@ -314,7 +331,7 @@ index 03ed871..4cb9d8c 100644
  }
  
  void recompinput::set_rumble(int controller_num, bool on) {
-@@ -138,21 +330,28 @@ bool controller_button_state(int controller_num, int32_t input_id) {
+@@ -138,21 +334,28 @@ bool controller_button_state(int controller_num, int32_t input_id) {
      if (input_id >= 0 && input_id < SDL_GameControllerButton::SDL_CONTROLLER_BUTTON_MAX) {
          SDL_GameControllerButton button = (SDL_GameControllerButton)input_id;
          bool ret = false;
@@ -343,7 +360,7 @@ index 03ed871..4cb9d8c 100644
          return ret;
      }
      return false;
-@@ -165,6 +364,7 @@ float controller_axis_state(int controller_num, int32_t input_id, bool allow_sup
+@@ -165,6 +368,7 @@ float controller_axis_state(int controller_num, int32_t input_id, bool allow_sup
          SDL_GameControllerAxis axis = (SDL_GameControllerAxis)(abs(input_id) - 1);
          bool negative_range = input_id < 0;
          float ret = 0.0f;
@@ -351,7 +368,7 @@ index 03ed871..4cb9d8c 100644
  
          {
              auto gather_axis_state = [&](SDL_GameController* controller) {
-@@ -193,12 +393,15 @@ float controller_axis_state(int controller_num, int32_t input_id, bool allow_sup
+@@ -193,12 +397,15 @@ float controller_axis_state(int controller_num, int32_t input_id, bool allow_sup
              }
              else {
                  auto &player = recompinput::players::get_player(controller_num);
@@ -367,7 +384,7 @@ index 03ed871..4cb9d8c 100644
          return std::clamp(ret, 0.0f, 1.0f);
      }
      return false;
-@@ -388,6 +591,11 @@ SDL_GameController *recompinput::get_controller_from_joystick_id(SDL_JoystickID
+@@ -388,6 +595,11 @@ SDL_GameController *recompinput::get_controller_from_joystick_id(SDL_JoystickID
      return nullptr;
  }
  
@@ -380,10 +397,11 @@ index 03ed871..4cb9d8c 100644
      std::lock_guard lock{ InputState.controllers_mutex };
      ControllerState& state = InputState.controller_states[SDL_JoystickInstanceID(SDL_GameControllerGetJoystick(controller))];
 diff --git a/recompinput/src/players.cpp b/recompinput/src/players.cpp
-index 08cb3f3..015cc3a 100644
+index 08cb3f3..c7e4f09 100644
 --- a/recompinput/src/players.cpp
 +++ b/recompinput/src/players.cpp
-@@ -1,13 +1,27 @@
+@@ -1,13 +1,28 @@
++#include <algorithm>
 +#include <cstdio>
  #include "recompinput/recompinput.h"
  #include "recompinput/players.h"
@@ -411,7 +429,7 @@ index 08cb3f3..015cc3a 100644
  void Player::button_pressed() {
      last_button_press_timestamp = ultramodern::time_since_start();
  }
-@@ -113,6 +127,163 @@ bool players::has_enough_players_assigned() {
+@@ -113,6 +128,256 @@ bool players::has_enough_players_assigned() {
      return PlayerState.players.get_count() >= PlayerState.min_players;
  }
  
@@ -559,23 +577,116 @@ index 08cb3f3..015cc3a 100644
 +        Player &player = PlayerState.players[i];
 +        if (player.controller != nullptr) {
 +            profiles::set_input_profile_for_player((int)i, shared_controller_profile, InputDevice::Controller);
-+            /* Disable the keyboard half for controller players. It defaults to
-+             * 0 (the keyboard SP profile) for every slot, which would make one
-+             * keyboard press drive every Kong at once. get_n64_input skips
-+             * negative profile indices. */
-+            profiles::set_input_profile_for_player((int)i, -1, InputDevice::Keyboard);
++            /* The keyboard half of each slot defaults to 0 (the keyboard SP
++             * profile), which would make one key press drive every Kong at once,
++             * so only slot 0 keeps it. That leaves the keyboard on player 1, as in
++             * single player, instead of the earlier -1 for every slot, which
++             * switched the keyboard off on every splitscreen map (2026-11-25).
++             * get_n64_input skips negative profile indices. */
++            profiles::set_input_profile_for_player((int)i,
++                (i == 0) ? profiles::get_sp_keyboard_profile_index() : -1, InputDevice::Keyboard);
 +        }
 +        recompinput::dbg_log("[players] slot %zu: controller ptr=%p profile=%d\n",
 +            i, (void*)player.controller, shared_controller_profile);
++    }
++    /* Unassigned slots keep the default keyboard profile 0 too, so in a 2P session a key press
++     * also showed up on N64 ports 2 and 3. Nothing in Adventure read those ports, but nothing
++     * should be able to (2026-11-25). Slot 0 keeps the keyboard even with no controller on it:
++     * with a player benched and no pad left, nothing is assigned, and starting this loop at 0
++     * would have left player 1 with no input device at all (review finding, 2026-11-25). */
++    profiles::set_input_profile_for_player(0, profiles::get_sp_keyboard_profile_index(), InputDevice::Keyboard);
++    for (size_t i = std::max<size_t>(players::get_number_of_assigned_players(), 1); i < max_num_players_supported; i++) {
++        profiles::set_input_profile_for_player((int)i, -1, InputDevice::Keyboard);
 +    }
 +    recompinput::dbg_log( "[players] single_player_mode is now %d, assigned_players=%zu\n",
 +        (int)is_single_player_mode(), players::get_number_of_assigned_players());
 +}
 +
++void players::refresh_assignment_in_place(size_t count) {
++    /* A controller came or went while a splitscreen map is live (DK64 fork, 2026-11-25; called
++     * through recomp_splitscreen_refresh_controllers, src/game/recomp_api.cpp). Re-running
++     * auto_assign_first_n_controllers here went wrong both ways: count 1 re-enabled
++     * single-player merge mode, so one pad drove every Kong; and a fresh assignment hands the
++     * surviving pads to slots 0..n-1 in detection order, so with 3-4 players a pad could land
++     * on another player's Kong. Instead every surviving pad keeps its slot, a slot whose pad is
++     * gone stays assigned but idle, and a newly connected pad fills the first idle slot below
++     * `count`. No logging: this runs on the game thread, where dbg_log is not safe; the mod logs
++     * the event through its own ring.
++     *
++     * A committed manual assignment is the player's own and is left alone, and merge mode has
++     * no slots to keep. */
++    if (manual_assignment_active || PlayerState.single_player_mode) {
++        return;
++    }
++    if (count > max_num_players_supported) {
++        count = max_num_players_supported;
++    }
++    std::vector<SDL_GameController*> controllers = get_all_detected_controllers();
++    auto is_connected = [&](SDL_GameController* c) {
++        for (SDL_GameController* d : controllers) {
++            if (d == c) {
++                return true;
++            }
++        }
++        return false;
++    };
++    auto is_assigned = [&](SDL_GameController* c) {
++        for (size_t i = 0; i < PlayerState.players.get_count(); i++) {
++            if (PlayerState.players[i].controller == c) {
++                return true;
++            }
++        }
++        return false;
++    };
++
++    /* 1. A pad that has gone leaves its slot idle. The slot keeps its place, so nobody shifts. */
++    for (size_t i = 0; i < PlayerState.players.get_count(); i++) {
++        Player &p = PlayerState.players[i];
++        if (p.controller != nullptr && !is_connected(p.controller)) {
++            p.controller = nullptr;
++        }
++    }
++
++    /* 2. A pad that is connected, not benched and not on a slot takes the first idle slot,
++     * else a new slot if there are fewer than count. Any existing idle slot is eligible, not
++     * only those below count: in a Kong Battle with a gapped join, such as ports {0, 2}, the
++     * host binds the connected count, so a participant can sit on a slot >= cc_number_of_players
++     * (splitscreen_main.c), and their pad must still be able to come back (review finding,
++     * 2026-11-25). */
++    int shared_controller_profile = profiles::get_sp_controller_profile_index();
++    for (SDL_GameController* c : controllers) {
++        if (c == nullptr || controller_is_benched(c) || is_assigned(c)) {
++            continue;
++        }
++        size_t slot = max_num_players_supported;
++        for (size_t i = 0; i < PlayerState.players.get_count(); i++) {
++            const Player &p = PlayerState.players[i];
++            if (p.controller == nullptr && !p.keyboard_enabled) {
++                slot = i;
++                break;
++            }
++        }
++        if (slot == max_num_players_supported) {
++            if (PlayerState.players.get_count() >= count) {
++                continue;
++            }
++            slot = PlayerState.players.get_count();
++            PlayerState.players.add_controller_player(c);
++        }
++        else {
++            PlayerState.players[slot].controller = c;
++            PlayerState.players[slot].button_pressed();
++        }
++        profiles::set_input_profile_for_player((int)slot, shared_controller_profile, InputDevice::Controller);
++        profiles::set_input_profile_for_player((int)slot,
++            (slot == 0) ? profiles::get_sp_keyboard_profile_index() : -1, InputDevice::Keyboard);
++    }
++}
++
  InputDevice players::get_player_input_device(int player_index, bool temp_player) {
      auto player_array = PlayerState.get_player_array(temp_player);
      if (!player_array.player_is_assigned(player_index)) {
-@@ -152,6 +323,9 @@ void playerassignment::stop_and_close_modal() {
+@@ -152,6 +417,9 @@ void playerassignment::stop_and_close_modal() {
  void playerassignment::commit_player_assignment() {
      stop_and_close_modal();
  
@@ -585,3 +696,27 @@ index 08cb3f3..015cc3a 100644
      PlayerState.players = PlayerState.temp_players;
      for (int i = 0; i < players::get_number_of_assigned_players(); i++) {
          Player &player = PlayerState.players[i];
+diff --git a/recompui/src/util/file.cpp b/recompui/src/util/file.cpp
+index 7ee84ed..298e1be 100644
+--- a/recompui/src/util/file.cpp
++++ b/recompui/src/util/file.cpp
+@@ -75,6 +75,19 @@ namespace recompui {
+         std::filesystem::path recomp_dir{};
+ 
+ #if defined(_WIN32)
++        /* DK64 fork (2026-12-13): honour APP_FOLDER_PATH on Windows too, as the Linux and macOS
++         * branch below already does. The automated play-test runner
++         * (mods/dk64_splitscreen_main_game/tools/ss_autotest.py) points it at a throwaway folder
++         * so a test run's saves, config and mods never touch the player's own. portable.txt
++         * cannot do that job here: assets load relative to the working directory on Windows
++         * (get_program_path() is ""), so the working directory has to stay the repo root. */
++        {
++            const char* app_folder_env = getenv("APP_FOLDER_PATH");
++            if (app_folder_env != nullptr && app_folder_env[0] != '\0') {
++                return std::filesystem::path{app_folder_env};
++            }
++        }
++
+         // Deduce local app data path.
+         PWSTR known_path = NULL;
+         HRESULT result = SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, NULL, &known_path);

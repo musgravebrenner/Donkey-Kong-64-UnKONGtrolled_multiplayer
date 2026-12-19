@@ -170,6 +170,40 @@ void clear_actor_interpolation_lockdowns(void) {
     }
 }
 
+/* @recomp: Splitscreen - lockdowns count FRAMES, not draws (2026-11-28).
+ * A lockdown (an actor warp, a model swap or a hand-state swap) skips that actor's interpolation
+ * for `value` draws, and the actor draw below decremented it once per draw. In single player that
+ * is once per frame. In splitscreen every actor is drawn once per viewport, so a value of 2 ran out
+ * inside one frame (viewports 0 and 1), and a value of 1 covered viewport 0 only. Each viewport
+ * has its own interpolation tags (MTXTAG_VIEWPORT_STRIDE), so viewports 1-3 interpolated straight
+ * across the jump: the warped or swapped actor smeared for a frame on players 2-4's screens, never
+ * player 1's, and worse in 3P/4P (vis-shared-actor-lockdown-per-draw, confirmed).
+ * In Adventure splitscreen the draw only TESTS the lockdown, and this tick, called once per frame
+ * right after the viewport loop (func_global_asm_805FD088, patches_ui.c), counts it down.
+ * Single player and Kong Battle keep the per-draw decrement exactly as before. */
+int ss_adventure_splitscreen(void); /* patches_ui.c */
+extern u8 D_global_asm_80750AB4;     /* viewports in this frame's loop (also declared below) */
+static int ss_lockdown_per_frame(void) {
+    return (D_global_asm_80750AB4 >= 2) && ss_adventure_splitscreen();
+}
+void tick_actor_interpolation_lockdowns(void) {
+    s32 i;
+    if (!ss_lockdown_per_frame()) {
+        return;
+    }
+    for (i = 0; i < ACTOR_LOCKDOWN_BUFFER_SIZE; i++) {
+        actor_lockdown_struct *ld = &actor_lockdowns[i];
+        if (ld->used) {
+            if (ld->value > 0) {
+                ld->value--;
+            }
+            if (ld->value == 0) {
+                ld->used = FALSE;
+            }
+        }
+    }
+}
+
 s32 getActorMatrixTag(Actor *ac) {
     if (ac->unk58 == 333) {
         // Main Menu barrel. This respawns every frame because dk64 lol
@@ -203,7 +237,10 @@ RECOMP_PATCH Gfx *func_global_asm_80614B34(Gfx *dl, Actor *arg1) {
         if (ld->used && ld->actor == arg1) {
             if (ld->value > 0) {
                 cur_drawn_model_skip_interpolation = TRUE;
-                ld->value--;
+                /* @recomp: Splitscreen - counted per frame there (tick_actor_interpolation_lockdowns). */
+                if (!ss_lockdown_per_frame()) {
+                    ld->value--;
+                }
             }
             if (ld->value == 0) {
                 ld->used = FALSE;
@@ -1155,6 +1192,8 @@ RECOMP_PATCH Gfx* func_global_asm_8065FD88(Gfx* dl, u8 arg1, u8 arg2) {
     s32 i;
     u8 pushed_matrix_group;
 
+    s32 ss_fluid_node = 0;
+
     var_s0 = D_global_asm_807F93C0;
     i = 0;
     while (var_s0) {
@@ -1194,7 +1233,25 @@ RECOMP_PATCH Gfx* func_global_asm_8065FD88(Gfx* dl, u8 arg1, u8 arg2) {
                     character_change_array[cc_player_index].unk270[3]);
             }
             // Tag Matrix
-            cur_drawn_model_transform_id = MTXTAG_FLUIDS + i;
+            /* @recomp: Splitscreen - a STABLE tag per fluid node (2026-11-28). MTXTAG_FLUIDS + i
+             * counts only the fluids drawn so far, and unk4C & 1 is a once-per-frame latch set by
+             * the first viewport that sees a fluid. So in viewports 1-3, which fluids are drawn
+             * depends on what player 1's view saw: when player 1 turned and an early fluid
+             * entered or left their view, later fluids in the other tiles changed tag for a frame.
+             * RT64 then interpolated their vertex-animated meshes against a different fluid -
+             * waterfalls and pools jumping or smearing as player 1 panned. That fits the open
+             * "water changes with player 1's view" item (vis-shared-fluid-tags-positional). The
+             * node's position in the list is stable; the two passes per viewport (arg2 0/1) get
+             * separate ranges below MTXTAG_SOLAR_FLARE (+0x100). Single player keeps the old
+             * numbering. Gated on Adventure splitscreen alone, not on the viewport count:
+             * full-screen dialogue drops the loop to one viewport, and switching numbering on that
+             * frame would pair each fluid with another (2026-11-28 fix review,
+             * overlays-fluid-tag-scheme-flips-on-fullscreen-dialogue). */
+            if (ss_adventure_splitscreen()) {
+                cur_drawn_model_transform_id = MTXTAG_FLUIDS + (arg2 ? 0x80 : 0) + (ss_fluid_node & 0x7F);
+            } else {
+                cur_drawn_model_transform_id = MTXTAG_FLUIDS + i;
+            }
             i++;
             pushed_matrix_group = FALSE;
             cur_model_transform_id_offset = 0;
@@ -1216,6 +1273,7 @@ RECOMP_PATCH Gfx* func_global_asm_8065FD88(Gfx* dl, u8 arg1, u8 arg2) {
             //
         }
         var_s0 = var_s0->next;
+        ss_fluid_node++;   /* every node, drawn or not: the stable tag above */
     }
     return dl;
 }

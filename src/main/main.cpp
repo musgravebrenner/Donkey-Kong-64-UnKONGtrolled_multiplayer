@@ -38,6 +38,7 @@
 #include "recompinput/recompinput.h"
 #include "recompinput/profiles.h"
 #include "donk_config.h"
+#include "dk64_autotest.h"
 #include "donk_sound.h"
 #include "donk_draw.h"
 #include "donk_support.h"
@@ -168,6 +169,14 @@ ultramodern::gfx_callbacks_t::gfx_data_t create_gfx() {
 }
 
 ultramodern::input::connected_device_info_t get_connected_device_info(int controller_num) {
+    /* Automated play-test: exactly the virtual controllers exist (src/game/autotest.cpp). */
+    if (dk64::autotest::active()) {
+        bool present = dk64::autotest::controller_connected(controller_num);
+        return ultramodern::input::connected_device_info_t{
+            .connected_device = present ? ultramodern::input::Device::Controller : ultramodern::input::Device::None,
+            .connected_pak = present ? ultramodern::input::Pak::RumblePak : ultramodern::input::Pak::None,
+        };
+    }
     if (recompinput::players::is_single_player_mode() || recompinput::players::get_player_is_assigned(controller_num)) {
         return ultramodern::input::connected_device_info_t{
             .connected_device = ultramodern::input::Device::Controller,
@@ -179,6 +188,25 @@ ultramodern::input::connected_device_info_t get_connected_device_info(int contro
         .connected_device = ultramodern::input::Device::None,
         .connected_pak = ultramodern::input::Pak::None,
     };
+}
+
+/* Every controller read the game makes goes through here (ultramodern osContGetReadData). In an
+ * automated play-test the mod's virtual pads answer instead of recompinput, so real pads and the
+ * keyboard cannot disturb a run. */
+static bool get_n64_input_or_autotest(int controller_num, uint16_t* buttons, float* x, float* y) {
+    if (dk64::autotest::active()) {
+        return dk64::autotest::get_input(controller_num, buttons, x, y);
+    }
+    return recompinput::profiles::get_n64_input(controller_num, buttons, x, y);
+}
+
+/* An error dialog would park an unattended run until the runner's timeout; in autotest it is
+ * reported as an ERROR result with its text instead. */
+static void message_box_or_autotest(const char* msg) {
+    if (dk64::autotest::handle_message_box(msg)) {
+        return;
+    }
+    recompui::message_box(msg);
 }
 
 #include "icon_bytes.h"
@@ -694,6 +722,8 @@ void on_launcher_init(recompui::LauncherMenu *menu) {
 // Not referenced by any patch, so it doesn't appear in the generated
 // RecompiledPatches/funcs.h forward declarations (only mods import it).
 extern "C" void recomp_set_splitscreen_player_count(uint8_t* rdram, recomp_context* ctx);
+extern "C" void recomp_ss_set_krusha_unlocked(uint8_t* rdram, recomp_context* ctx);
+extern "C" void recomp_splitscreen_refresh_controllers(uint8_t* rdram, recomp_context* ctx);
 extern "C" void recomp_get_connected_controller_count(uint8_t* rdram, recomp_context* ctx);
 extern "C" void recomp_get_effective_player_count(uint8_t* rdram, recomp_context* ctx);
 // Splitscreen "leave the session" exports (recomp_api.cpp). recomp_splitscreen_leave is
@@ -836,11 +866,17 @@ static LONG CALLBACK dk64_crash_veh(PEXCEPTION_POINTERS ep) {
 
 static void dk64_crash_recorder_install() {
     char path[MAX_PATH];
-    DWORD len = GetEnvironmentVariableA("LOCALAPPDATA", path, MAX_PATH);
-    if (len == 0 || len + 40 >= MAX_PATH) {
-        return;
+    /* DK64_CRASH_LOG (2026-12-13) lets an automated play-test run keep its crash in its own
+     * folder (src/game/autotest.cpp). Without it, ss_crash.py symbolised a 2026-11-04 crash with
+     * a 2026-12-09 map, because every build's crashes share one file. */
+    DWORD len = GetEnvironmentVariableA("DK64_CRASH_LOG", path, MAX_PATH);
+    if (len == 0 || len >= MAX_PATH) {
+        len = GetEnvironmentVariableA("LOCALAPPDATA", path, MAX_PATH);
+        if (len == 0 || len + 40 >= MAX_PATH) {
+            return;
+        }
+        lstrcatA(path, "\\DK64Recompiled\\dk64_crash.log");
     }
-    lstrcatA(path, "\\DK64Recompiled\\dk64_crash.log");
     dk64_crash_file = CreateFileA(path, FILE_APPEND_DATA, FILE_SHARE_READ, nullptr, OPEN_ALWAYS,
         FILE_ATTRIBUTE_NORMAL, nullptr);
     if (dk64_crash_file == INVALID_HANDLE_VALUE) {
@@ -870,6 +906,9 @@ static void dk64_crash_recorder_install() {
 int main(int argc, char** argv) {
     (void)argc;
     (void)argv;
+    /* First, so its watchdog covers everything after it, start-up failures included
+     * (src/game/autotest.cpp). Does nothing unless DK64_AUTOTEST is set. */
+    dk64::autotest::init_from_env();
     recomp::Version project_version{};
     if (!recomp::Version::from_string(version_string, project_version)) {
         ultramodern::error_handling::message_box(("Invalid version string: " + version_string).c_str());
@@ -1004,6 +1043,8 @@ int main(int argc, char** argv) {
     REGISTER_FUNC(recomp_get_cutscene_bordering);
     REGISTER_FUNC(recomp_get_mp_enabled);
     REGISTER_FUNC(recomp_set_splitscreen_player_count);
+    REGISTER_FUNC(recomp_ss_set_krusha_unlocked);
+    REGISTER_FUNC(recomp_splitscreen_refresh_controllers);
     REGISTER_FUNC(recomp_get_connected_controller_count);
     REGISTER_FUNC(recomp_get_effective_player_count);
     REGISTER_FUNC(recomp_splitscreen_leave);
@@ -1013,11 +1054,13 @@ int main(int argc, char** argv) {
     REGISTER_FUNC(recomp_get_ui_bounds);
     REGISTER_FUNC(recomp_get_ui_pillar);
     REGISTER_FUNC(recomp_get_gyro_deltas);
+    REGISTER_FUNC(recomp_get_gyro_deltas_for_player);
     REGISTER_FUNC(recomp_get_mouse_deltas);
     REGISTER_FUNC(recomp_get_inverted_axes);
     REGISTER_FUNC(recomp_get_analog_inverted_axes);
     REGISTER_FUNC(recomp_get_swimming_inverted_axes);
     REGISTER_FUNC(recomp_get_first_person_inverted_axes);
+    dk64::autotest::register_exports();
     recompui::register_ui_exports();
     recomputil::register_data_api_exports();
     recomptheme::set_custom_theme();
@@ -1057,7 +1100,7 @@ int main(int argc, char** argv) {
 
     ultramodern::input::callbacks_t input_callbacks{
         .poll_input = recompinput::poll_inputs,
-        .get_input = recompinput::profiles::get_n64_input,
+        .get_input = get_n64_input_or_autotest,
         .set_rumble = recompinput::set_rumble,
         .get_connected_device_info = get_connected_device_info,
     };
@@ -1068,7 +1111,7 @@ int main(int argc, char** argv) {
     };
 
     ultramodern::error_handling::callbacks_t error_handling_callbacks{
-        .message_box = recompui::message_box,
+        .message_box = message_box_or_autotest,
     };
 
     ultramodern::threads::callbacks_t threads_callbacks{

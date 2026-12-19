@@ -129,10 +129,18 @@ on a hot function is worse than none, because the next real mismatch gets waved 
 | Player 2's stick moves both cameras | `cc_player_index` used in actor context | Use the camera's own owner, `CaaD->unkFB`. `cc_player_index` is stale outside the player pass |
 | Wrong Kong attributed (shop, cutscene) | `cc_player_index` at a loading-zone/trigger | The trigger actor spawns *before* players, so it holds the previous frame's last player |
 | Inventory differs between players | `SS_INV_MELON_PARITY`, `DIVERGE` records | Inventory is deliberately shared via `PlayerProgress` record 0 |
-| Half the screen black | A renderer that sets a full-screen scissor and restores it to `character_change_array[0]` | `func_global_asm_8070770C` still does this on interior maps — a known follow-up |
+| Half the screen black | A renderer that sets a full-screen scissor and restores it to `character_change_array[0]` | `func_global_asm_8070770C` did this on interior chunks, chosen from player 1's chunk. Fixed 2026-11-28 (`ss_interior_backdrop`, ARCHITECTURE.md §8) |
+| A screen loses its world (sky only) or its widescreen, only sometimes | A draw inside the tile pass that loads another viewport, or resets the alignment to NONE, and is not undone | The sun sprite did this through `806FEDB0(dl, 0)`. `8062C29C` now re-asserts the tile's TILED viewport after the sky pass. Anything new drawn mid-pass needs the same. ARCHITECTURE.md §8, "How RT64 decides what is wide" |
+| Stale or smeared strips at a tile's edges | A FILL or texture rectangle in 4:3 tile coordinates without a rect alignment, mapped into the 4:3 band | Anchor it with `ss_tile_span_begin`/`ss_tile_span_end` (patches_ui.c). Every tile now gets a black widened pre-fill first |
 | Cutscene double-fires or freezes | `D_global_asm_8076A0B1` bit `0x10` | `func_global_asm_8061CB50` is `(is_cutscene_active == 1) \|\| (flags & 0x10)` with ~40 call sites. Release `0x10` only where the autowalk cancel happens, never blanket-clear it |
 | Can't enter an area | The shared `not_in_zone` byte; `global_properties_bitfield` bit `0x400` | A Kong parked on a foreign door's pad pins that trigger for everyone |
 | Distance-rendered objects float | See the eliminated list below | Five hypotheses already closed |
+| Something behaves like Kong Battle in co-op (camera, damage, ammo, moves, silent pickups) | A `cc_number_of_players >= 2` or `D_807FBB64 & 0x04000000` test in vanilla code | The mod sets both on Adventure maps. Give that one reader the single-player value with an `ss_adv_split` hook (`us.toml`, "Single-player rules in Adventure co-op"). Never clear the arena bit: the co-op death paths need it. ARCHITECTURE.md §6 |
+| A sound is heard only near player 1, or pans with player 1's view | A listener read of `character_change_array[0]` | See the listener table in ARCHITECTURE.md §6. Music and echo follow player 1 by decision; loops and room ambience now follow the nearest camera |
+| Players 2-4 lack a move, weapon, upgrade or count that player 1 has; or a pickup by players 2-4 doesn't count | A direct read or write of `D_807FC950[player]` (per-player progress record) instead of record 0 / `D_807FD568` | Records 1-3 are a per-frame copy of record 0 (`ss_coop_progress_share`), so reads should be right. A write lands in records 1-3 and is lost: the log shows `ev=recleak off=..` (offset `/0x5E` = Kong, `%0x5E` = field). Point that writer at record 0 with a `us.toml` hook, like the rainbow coin (`806F54E0`). ARCHITECTURE.md §6 |
+| Krusha can't collect, open or use something Chunky can | The Kong test at that site: an actor type (`unk58 == 6`) or a Kong index (`== 4`), and a table with only five Kong entries | Krusha is actor 7 / Kong 5. Give that one register Chunky's value with `ss_krusha_actor` / `ss_krusha_kong` / `ss_krusha_as_chunky` (`us.toml`, "Krusha as a playable co-op character"). Leave his body alone (model, animations, physics). ARCHITECTURE.md §7 |
+| Krusha's bananas, coins or moves are lost on save, or Chunky's totals jump | `ss_krusha_progress_mirror` (`splitscreen_main.c`): record 5 against record 4 | Record 5 is never saved. The per-frame fold is the only thing that carries writes there into Chunky's record. A jump means a single event wrote to both records in one frame |
+| 6th Tag Barrel slot missing, or always locked | The per-frame `recomp_ss_set_krusha_unlocked` call (mod), `GLOBALFLAG_KRUSHA_MENU` (0x21), `ss_krusha_slot_open` | The host defaults to locked. The slot exists only in Adventure co-op (`ss_adv_split`), never in single player |
 
 ---
 
@@ -201,6 +209,25 @@ framework exists to avoid.
 If the new signal is a *condition that should never happen*, add it as an invariant instead (see
 [TELEMETRY.md](TELEMETRY.md) § Adding an invariant). Invariants are latched and get a PASS/FAIL row,
 so a regression re-announces itself automatically in every later session.
+
+### Finding who called a function: there is no `$ra`
+
+N64Recomp emits a `jal` as a plain C call and never writes `ctx->r31`, so a hook cannot read its
+caller from `$ra`. To trace a damage, action or collision back to its source (2026-12-14, the
+co-op arrival hit):
+
+1. Hook the funnel's entry and log its arguments with the actor that is ticking
+   (`gCurrentActorPointer`, 0x807FBB40). Useful funnels: `setAction` (0x806EB0C0), whose handler
+   is `action_initiation_function_list[action]` at 0x80752C70, and the collision queue
+   `func_global_asm_80679200`, called with victim, source and type.
+2. List the candidate call sites: `grep "jal         0x<target>"` across `RecompiledFuncs/`. Put a
+   one-line hook on each `jal` that sets a site number in a host static (on the `jal`
+   itself, not its delay slot). The funnel's logger reports the number and clears it.
+3. When the callers are a jump table (`806794EC`, `8067A1DC`), read the `switch
+   (jr_addend_...)` in the recompiled C. It maps each case to its label, which the decomp's
+   `GLOBAL_ASM` pragma doesn't show.
+
+Remove the probes once the cause is named, and record the trace next to the fix.
 
 ---
 

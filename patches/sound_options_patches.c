@@ -177,13 +177,33 @@ RECOMP_PATCH void func_global_asm_807144B8(s8 arg0) {
 
 extern s32 D_global_asm_807FBB64;
 extern int gameIsInDKTVMode(void);
+int ss_adventure_splitscreen(void); /* patches_ui.c - Adventure splitscreen, Kong Battle excluded */
+
+/* @recomp: Splitscreen - the Kong Battle follow camera stays out of Adventure (2026-11-25).
+ *
+ * This returns TRUE when the camera should auto-swing behind the moving Kong (its only caller,
+ * func_global_asm_8062133C, then eases CaaD->unkB2 toward the Kong's heading through
+ * func_global_asm_80624978 - RecompiledFuncs funcs_41.c 0x806219E0/0x806219F4). The 0x04000000
+ * half of the vanilla mask is the per-map "Kong Battle arena" bit, so vanilla forces Follow on
+ * battle arenas. The splitscreen mod sets that same bit on every Adventure map it runs
+ * (splitscreen_main.c, D_global_asm_807FBB64 |= SPLITSCREEN_ALLOW_MULTIPLAYER_BIT), which
+ * turned every co-op camera into Follow Cam whatever the Camera option said: it swung back
+ * behind the Kong while moving and undid C-button and right-stick orbits. Found by the
+ * 2026-11-24 sound/controls sweep, confirmed by two independent verifiers.
+ *
+ * The bit itself has to stay set: the co-op death paths rely on it (ARCHITECTURE.md, co-op
+ * death). So only this reader ignores it, and only in Adventure splitscreen. Kong Battle
+ * keeps its follow camera. */
+static s32 ss_follow_cam_mask(void) {
+    return ss_adventure_splitscreen() ? 0x4 : 0x04000004;
+}
 
 // @recomp: Camera Type
 RECOMP_PATCH u8 func_global_asm_80621174(s32 arg0, PlayerAdditionalActorData *arg1, Actor *arg2) {
     // Formatting is off here for better manual formatting. Whitespace doesn't affect the match here.
     // clang-format off
     return (arg2->control_state == 0x5B) ||
-           ((D_global_asm_807FBB64 & 0x04000004) && (arg2->unkB8 != 0.0f)) ||
+           ((D_global_asm_807FBB64 & ss_follow_cam_mask()) && (arg2->unkB8 != 0.0f)) ||
            (D_global_asm_807FBB64 & 0x08000000) ||
            (arg1->unkAC & 4) ||
            ((arg1->unkAC & 8) && (arg2->unkB8 != 0.0f)) ||
@@ -220,7 +240,34 @@ const u8 banned_analog_states[] = {
     0x67, // Instrument
 };
 
-u8 get_analog_allowed(void) {
+/* @recomp: Splitscreen - `owner` is the Kong whose camera is asking (2026-11-25).
+ *
+ * This used to test gCurrentPlayer. Every caller runs inside the camera ACTOR's update
+ * (func_global_asm_8061D1FC and func_global_asm_80620628, both reached from
+ * func_global_asm_8061DBD4), and gCurrentPlayer is only set per player during the player pass,
+ * so there it holds whichever player updated LAST. In 2P, player 2 crouching, aiming, pulling out
+ * a gun or playing an instrument switched off player 1's right-stick camera (and, in Analog mode,
+ * its C-left/C-right too), while player 1 could still swing the camera while aiming, which
+ * single player prevents. Same trap as the stick read beside it, which was fixed to use the
+ * camera's owner CaaD->unkFB (recomp_analog_camera_get below). In single player the owner is
+ * player 1, as gCurrentPlayer was, so 1P is unchanged. */
+extern u8 cc_number_of_players;
+int ss_adventure_splitscreen(void); /* patches_ui.c - Adventure splitscreen, Kong Battle excluded */
+
+/* The Kong who owns a camera: CaaD->unkFB is the owner's player index, the same index the
+ * right-stick read uses (recomp_analog_camera_get(CaaD->unkFB, ...)). CaaD->unk0 is NOT the owner,
+ * only the camera's FOCUS actor: it can be a non-player, and when the focus is deleted the game
+ * resets it to gPlayerPointer (code_201B0.c:650-651), which is always player 1 (review finding,
+ * 2026-11-25). NULL if the index is out of range, and get_analog_allowed then falls back to
+ * gCurrentPlayer as before. */
+static Actor *ss_camera_owner(CameraPaad *CaaD) {
+    if ((character_change_array != NULL) && (CaaD->unkFB < cc_number_of_players)) {
+        return character_change_array[CaaD->unkFB].playerPointer;
+    }
+    return NULL;
+}
+
+u8 get_analog_allowed(Actor *owner) {
     u32 i;
 
     if (!analog_cam_enabled()) {
@@ -229,8 +276,11 @@ u8 get_analog_allowed(void) {
     if (gameIsInDKTVMode()) {
         return FALSE;
     }
+    if (owner == NULL) {
+        owner = gCurrentPlayer;
+    }
     for (i = 0; i < sizeof(banned_analog_states); i++) {
-        if (banned_analog_states[i] == gCurrentPlayer->control_state) {
+        if (banned_analog_states[i] == owner->control_state) {
             return FALSE;
         }
     }
@@ -298,6 +348,7 @@ typedef struct Struct807FD610 {
 extern Struct807FD610 D_global_asm_807FD610[];
 extern PlayerAdditionalActorData *extra_player_info_pointer;
 extern u8 cc_player_index;
+extern u8 D_global_asm_807ECDFC[]; /* input poll: player index -> N64 port (code_F600.c) */
 
 // @recomp: Orbit Camera
 RECOMP_PATCH void func_global_asm_806EA200(void) {
@@ -441,7 +492,7 @@ RECOMP_PATCH void func_global_asm_8061D1FC(Actor* arg0) {
     } else {
         arg0->distance_from_floor += ((CaaD->unkB8 - arg0->distance_from_floor) * 0.2);
     }
-    if (analog_cam_enabled() && get_analog_allowed()) {
+    if (analog_cam_enabled() && get_analog_allowed(ss_camera_owner(CaaD))) {
         /* @recomp: CaaD->unkFB is this camera's owning player index. */
         recomp_analog_camera_get(CaaD->unkFB, &dRStickX, &dRStickY);
         dRStickX *= recomp_get_analog_cam_sensitivity() * -5.7f * getFrameDelta();
@@ -529,7 +580,7 @@ RECOMP_PATCH void func_global_asm_80620628(Actor* arg0, s32 arg1, s16 arg2, u8 a
     if ((temp_v1->unk58 == 5) && (character_change_array[temp_s1->unkFB].unk2C0 != 1)) {
         var_f30 = 0.333f;
     }
-    if (!analog_cam_enabled() || !get_analog_allowed()) {
+    if (!analog_cam_enabled() || !get_analog_allowed(ss_camera_owner(temp_s1))) {
         func_global_asm_8062217C(arg0, 1);
         temp_s1->unkB8 = 10.0f;
         arg0->distance_from_floor = 10.0f;
@@ -581,7 +632,18 @@ RECOMP_PATCH void func_global_asm_80620628(Actor* arg0, s32 arg1, s16 arg2, u8 a
         spB4 = character_change_array->unk21C;
         spB0 = character_change_array->unk220;
         spAC = character_change_array->unk224;
-        if (!analog_cam_enabled() || !get_analog_allowed()) {
+        /* SS-INSTR BEGIN */
+        /* @recomp: Splitscreen - vanilla falls back to record 0 (player 1's look-at point), so a
+         * failed re-placement of player k's camera snapped it to where player 1 was looking
+         * (2026-11-24 sweep, camera:cam-placement-fallback-p1-lookat). Use this camera's own
+         * owner, as line 579 above already does. Kong Battle keeps the vanilla read. */
+        if (ss_adventure_splitscreen() && (temp_s1->unkFB != 0) && (temp_s1->unkFB < cc_number_of_players)) {
+            spB4 = character_change_array[temp_s1->unkFB].unk21C;
+            spB0 = character_change_array[temp_s1->unkFB].unk220;
+            spAC = character_change_array[temp_s1->unkFB].unk224;
+        }
+        /* SS-INSTR END */
+        if (!analog_cam_enabled() || !get_analog_allowed(ss_camera_owner(temp_s1))) {
             func_global_asm_8062217C(arg0, 1);
         }
         temp_s1->unkA0 = temp_s1->unkA4;
@@ -710,8 +772,26 @@ RECOMP_PATCH void func_global_asm_806EA628(void) {
         stick_x = D_global_asm_807FD610[cc_player_index].unk2E;
         stick_y = D_global_asm_807FD610[cc_player_index].unk2F;
         recomp_get_first_person_inverted_axes(&invX, &invY);
-        recomp_get_mouse_deltas(&dMouseX, &dMouseY);
-        recomp_get_gyro_deltas(&dGyroY, &dGyroX);
+        /* @recomp: Splitscreen (2026-11-25). This runs in the aiming player's own tick, so
+         * cc_player_index is that player. Their N64 port (= host slot) is
+         * D_global_asm_807ECDFC[cc_player_index], the input poll's player -> port table. That is
+         * the identity in Adventure, but not in a Kong Battle with a gapped join, such as ports
+         * {0, 2} (review finding, 2026-11-25). The gyro used to come from controller 0 for every
+         * player: players 2-4 could not gyro-aim, and player 1 tilting their pad turned whoever
+         * else was in first person. The mouse has no player at all, so in multiplayer it now
+         * belongs to the player on port 0, together with the keyboard (host slot 0 keeps the
+         * keyboard profile, players.cpp); otherwise one bumped mouse turned every first-person
+         * player at once. Single player is unchanged (merge mode sums every gyro). */
+        {
+            u8 ss_port = D_global_asm_807ECDFC[cc_player_index & 3];
+            if ((cc_number_of_players < 2) || (ss_port == 0)) {
+                recomp_get_mouse_deltas(&dMouseX, &dMouseY);
+            } else {
+                dMouseX = 0.0f;
+                dMouseY = 0.0f;
+            }
+            recomp_get_gyro_deltas_for_player(ss_port, &dGyroY, &dGyroX);
+        }
         if (stick_x == 0) {
             if (dGyroX != 0.0f) {
                 stick_x = dGyroX;

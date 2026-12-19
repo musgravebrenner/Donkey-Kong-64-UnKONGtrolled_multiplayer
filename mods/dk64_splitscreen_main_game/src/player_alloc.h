@@ -16,8 +16,9 @@ typedef enum {
 /* Resets mod-local state. Call once on startup (recomp_on_init). */
 void splitscreen_init_player_alloc(void);
 
-/* Given how many Kongs are unlocked, how many splitscreen players should be
- * active right now (respecting g_user_player_pref). Map-load time only. */
+/* Given how many characters can be played (UnlockedKongsInfo.roster_count: the unlocked Kongs
+ * plus Krusha while Chunky is locked), how many splitscreen players should be active right now
+ * (respecting g_user_player_pref, capped at 4). Map-load time only. */
 u8 calculate_active_player_count(u8 unlocked_count);
 
 /* Writes the first active_count unlocked Kongs into current_character_index[]
