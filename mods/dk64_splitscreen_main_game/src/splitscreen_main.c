@@ -290,6 +290,23 @@ static u8 map_coop_race_kong(Maps map) {
          * setup, one per map, and Castle's reverses the shared track in place. */
         case MAP_JAPES_MINECART:
             return KONG_DIDDY;
+        /* Baboon Blast (2026-12-20, the user: a DK on the pad takes everyone in, 4P splitscreen,
+         * whatever Kong the others are). The pad's own condition 0x12 already passes for ANY DK
+         * locked on it (8063F370-8063F418 loops over every actor). The course always plays as DK,
+         * whoever walked in: its golden banana is DK's. Before this, the course was a single-player
+         * detour as the Kong the 805FF5A0 capture guessed walked in. The warp is the delayed
+         * 806E5C2C -> 805FF9AC, run from the main loop outside any actor tick, so that guess was
+         * the "near" fallback, which can pick a non-DK: a 2P entry logged ev=detour how=near
+         * kong=1 (Diddy). A non-DK cannot finish the course. The engine half - launching players
+         * 2-4, knock-outs, barrels that wait for each other - is ss_blast_* in patches_ui.c. */
+        case MAP_JAPES_BARREL_BLAST:
+        case MAP_AZTEC_BARREL_BLAST:
+        case MAP_GALLEON_BARREL_BLAST:
+        case MAP_FACTORY_BARREL_BLAST:
+        case MAP_CAVES_BARREL_BLAST:
+        case MAP_CASTLE_BARREL_BLAST:
+        case MAP_FUNGI_BARREL_BLAST:
+            return KONG_DK;
         default:
             return 0xFF;
     }
@@ -2413,6 +2430,31 @@ extern s32 func_global_asm_807318AC(s16 arg0, s16 arg1);
 static u8 s_trigger_player = 0xFF;
 static u32 s_trigger_frame = 0;
 
+/* Co-op Baboon Blast (2026-12-20): on a course, a frozen player - waiting on the spawn for the
+ * engine to launch them, or knocked out and back on it - is not inside any zone. A zone fires
+ * only when someone ENTERS it (activation type 0, the not_in_zone edge below, ORed over every
+ * player), so a Kong parked inside one would keep it from ever firing for the others. This was
+ * first written as the cause of the Galleon hang (the second faller sat in the water in flight
+ * state for 2000 ticks), but the measurements say otherwise: neither Galleon's nor Castle's fall
+ * zone reaches the spawn (they fired with the faller at y ~40 and ~175, spawns at 219 and 215).
+ * The real cause was the zone switching itself off when it fires; the engine re-arms it
+ * (ss_blast_rearm_falls, patches_lightning.c). This stays as a guard, since it costs nothing
+ * and holds for any course whose spawn does sit in a zone. Frozen = SS_PAUSE_FREEZE_BIT, 0x20 in
+ * PaaD->unk1F4, which on a course only the engine's waiting and knocked-out players (and a
+ * player in their pause menu) carry. */
+static u8 map_is_baboon_blast(Maps map) {
+    return map_coop_race_kong(map) == KONG_DK;
+}
+
+static s32 trigger_skips_player(s32 i) {
+    Actor *pl;
+    if ((cc_number_of_players < 2) || !map_is_baboon_blast(current_map)) {
+        return FALSE;
+    }
+    pl = character_change_array[i].playerPointer;
+    return (pl != NULL) && (pl->PaaD != NULL) && (pl->PaaD->unk1F4 & 0x20);
+}
+
 RECOMP_PATCH u8 func_global_asm_8072EA90(TriggerData *arg0) {
     u8 var_t3;
     u8 playerIndex;
@@ -2427,6 +2469,11 @@ RECOMP_PATCH u8 func_global_asm_8072EA90(TriggerData *arg0) {
     var_t4 = 0;
     for (playerIndex = 0; playerIndex < cc_number_of_players; playerIndex++) {
         if (character_change_array[playerIndex].does_player_exist != 0) {
+            /* SS-INSTR BEGIN */
+            if (trigger_skips_player(playerIndex)) {
+                continue;
+            }
+            /* SS-INSTR END */
             if (arg0->raw.height == -1 || (arg0->raw.y <= character_change_array[playerIndex].playerPointer->y_position && character_change_array[playerIndex].playerPointer->y_position < (arg0->raw.y + arg0->raw.height))) {
                 d = ((arg0->raw.x - character_change_array[playerIndex].playerPointer->x_position) * (arg0->raw.x - character_change_array[playerIndex].playerPointer->x_position)) + ((arg0->raw.z - character_change_array[playerIndex].playerPointer->z_position) * (arg0->raw.z - character_change_array[playerIndex].playerPointer->z_position));
                 if (d < (arg0->raw.radius * arg0->raw.radius)) {

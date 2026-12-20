@@ -101,6 +101,10 @@ PATCHES = [
     ("patches/patches_ui.c",
      "func_global_asm_805FF898",
      "lib/dk64_decomp/src/global_asm/code_3C10.c", 494, 506),
+    # 2026-12-20 co-op Baboon Blast: Crystal Caves' fall test watches every player in play.
+    ("patches/patches_ui.c",
+     "func_global_asm_80645700",
+     "lib/dk64_decomp/src/global_asm/propScripts.c", 735, 767),
 ]
 
 

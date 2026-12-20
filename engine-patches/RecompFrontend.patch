@@ -59,17 +59,17 @@ index 1961e29..b75ce27 100644
      void remove_controller_state(SDL_JoystickID joystick_id);
      void add_rotation_deltas(SDL_JoystickID joystick_id, float rot_x, float rot_y);
 diff --git a/recompinput/include/recompinput/players.h b/recompinput/include/recompinput/players.h
-index 6c59b61..ad31307 100644
+index 6c59b61..1d90aca 100644
 --- a/recompinput/include/recompinput/players.h
 +++ b/recompinput/include/recompinput/players.h
-@@ -26,6 +26,51 @@ namespace recompinput {
+@@ -26,6 +26,59 @@ namespace recompinput {
          bool get_player_is_assigned(int player_index, bool temp_player = false);
          bool has_enough_players_assigned();
          InputDevice get_player_input_device(int player_index, bool temp_player = false);
 +
 +        /* Exits single-player mode and assigns the first `count` currently
-+         * connected controllers (in detection order) directly to player
-+         * slots 0..count-1, bypassing the interactive "Assign Players"
++         * connected controllers (in session seat order - release_seats below)
++         * directly to player slots 0..count-1, bypassing the interactive "Assign Players"
 +         * modal. For games that want to auto-start a known number of
 +         * splitscreen players without requiring the player to manually
 +         * press a button on each controller first. Passing count<=1 just
@@ -111,6 +111,14 @@ index 6c59b61..ad31307 100644
 +        /* Un-bench everything (the session ended - back at the main menu). */
 +        void clear_benched_players();
 +        size_t get_benched_player_count();
++
++        /* Session seats (DK64 fork, 2026-12-20; recompinput/seats.h): the first
++         * auto_assign_first_n_controllers() that is not single-player merge mode
++         * fixes which controller is player 1-4, and later ones keep that order
++         * instead of re-deriving it from detection order at every map load.
++         * release_seats() ends that (the session ended - back at the main menu). */
++        void release_seats();
++        bool seats_are_locked();
      }
  
      namespace playerassignment {
@@ -418,10 +426,10 @@ index 03ed871..0b7f5ab 100644
      std::lock_guard lock{ InputState.controllers_mutex };
      ControllerState& state = InputState.controller_states[SDL_JoystickInstanceID(SDL_GameControllerGetJoystick(controller))];
 diff --git a/recompinput/src/players.cpp b/recompinput/src/players.cpp
-index 08cb3f3..c7e4f09 100644
+index 08cb3f3..d66add6 100644
 --- a/recompinput/src/players.cpp
 +++ b/recompinput/src/players.cpp
-@@ -1,13 +1,28 @@
+@@ -1,13 +1,29 @@
 +#include <algorithm>
 +#include <cstdio>
  #include "recompinput/recompinput.h"
@@ -429,6 +437,7 @@ index 08cb3f3..c7e4f09 100644
  #include "recompinput/profiles.h"
  #include "recompinput/input_events.h"
 +#include "recompinput/input_state.h"
++#include "recompinput/seats.h"
  #include "ultramodern/ultramodern.hpp"
  #include "composites/ui_assign_players_modal.h"
  #include "config/ui_config_page_controls.h"
@@ -450,7 +459,7 @@ index 08cb3f3..c7e4f09 100644
  void Player::button_pressed() {
      last_button_press_timestamp = ultramodern::time_since_start();
  }
-@@ -113,6 +128,256 @@ bool players::has_enough_players_assigned() {
+@@ -113,6 +129,313 @@ bool players::has_enough_players_assigned() {
      return PlayerState.players.get_count() >= PlayerState.min_players;
  }
  
@@ -540,6 +549,36 @@ index 08cb3f3..c7e4f09 100644
 +    return benched_controllers.size();
 +}
 +
++/* Which controller is player 1-4, fixed for a session (DK64 fork, 2026-12-20; the reasoning and
++ * the pure logic are in recompinput/seats.h). Taken by the first auto-assignment that is not
++ * single-player merge mode, which in Adventure is the first splitscreen area after a save file is
++ * started, and in Kong Battle the character select. Released at the main menu (release_seats). */
++static bool seats_locked = false;
++static seats::Seats seat_list;
++
++/* The controllers in play (detected, not benched), in seat order for a fresh session. */
++static std::vector<seats::Pad> pads_in_play(const std::vector<SDL_GameController*>& controllers) {
++    std::vector<seats::Pad> pads;
++    for (SDL_GameController* c : controllers) {
++        if (c == nullptr || controller_is_benched(c)) {
++            continue;
++        }
++        SDL_Joystick* joy = SDL_GameControllerGetJoystick(c);
++        pads.push_back({ c, SDL_GameControllerGetPlayerIndex(c), joy ? (int)SDL_JoystickInstanceID(joy) : INT32_MAX });
++    }
++    seats::sort_pads(pads);
++    return pads;
++}
++
++void players::release_seats() {
++    seats_locked = false;
++    seat_list.clear();
++}
++
++bool players::seats_are_locked() {
++    return seats_locked;
++}
++
 +void players::auto_assign_first_n_controllers(size_t count) {
 +    /* A committed manual assignment wins - see manual_assignment_active. */
 +    if (manual_assignment_active) {
@@ -564,15 +603,33 @@ index 08cb3f3..c7e4f09 100644
 +    recompinput::dbg_log( "[players] auto_assign_first_n_controllers(%zu): detected %zu controllers, %zu benched:\n", count, controllers.size(), benched_controllers.size());
 +    for (size_t i = 0; i < controllers.size(); i++) {
 +        SDL_Joystick* joy = controllers[i] ? SDL_GameControllerGetJoystick(controllers[i]) : nullptr;
-+        recompinput::dbg_log( "  [%zu] ptr=%p joystick_instance_id=%d name=%s%s\n", i, (void*)controllers[i],
-+            joy ? SDL_JoystickInstanceID(joy) : -1, controllers[i] ? SDL_GameControllerName(controllers[i]) : "null",
++        recompinput::dbg_log( "  [%zu] ptr=%p joystick_instance_id=%d player_index=%d name=%s%s\n", i, (void*)controllers[i],
++            joy ? SDL_JoystickInstanceID(joy) : -1, controllers[i] ? SDL_GameControllerGetPlayerIndex(controllers[i]) : -1,
++            controllers[i] ? SDL_GameControllerName(controllers[i]) : "null",
 +            controller_is_benched(controllers[i]) ? " (benched)" : "");
 +    }
-+    for (size_t i = 0; i < controllers.size() && PlayerState.players.get_count() < count; i++) {
-+        if (controller_is_benched(controllers[i])) {
-+            continue;
++    /* Slots come from the session's seats, not from the detection order above (seats.h): the
++     * first assignment of a session takes them, every later one only brings them up to date. */
++    std::vector<seats::Pad> pads = pads_in_play(controllers);
++    const char* seat_event = "kept";
++    if (!seats_locked) {
++        seat_list = seats::take(pads);
++        seats_locked = true;
++        seat_event = "taken";
++    }
++    else if (seats::reconcile(seat_list, pads)) {
++        seat_event = "updated";
++    }
++    recompinput::dbg_log("[players] seats %s:", seat_event);
++    for (size_t i = 0; i < seat_list.size(); i++) {
++        recompinput::dbg_log(" %zu=%p", i + 1, seat_list[i]);
++    }
++    recompinput::dbg_log("\n");
++    for (const void* handle : seats::slot_order(seat_list)) {
++        if (PlayerState.players.get_count() >= count) {
++            break;
 +        }
-+        PlayerState.players.add_controller_player(controllers[i]);
++        PlayerState.players.add_controller_player((SDL_GameController*)handle);
 +    }
 +
 +    /* Setting PlayerState.players alone isn't enough - the actual N64 button
@@ -673,10 +730,19 @@ index 08cb3f3..c7e4f09 100644
 +     * only those below count: in a Kong Battle with a gapped join, such as ports {0, 2}, the
 +     * host binds the connected count, so a participant can sit on a slot >= cc_number_of_players
 +     * (splitscreen_main.c), and their pad must still be able to come back (review finding,
-+     * 2026-11-25). */
++     * 2026-11-25).
++     *
++     * The session's seats follow the same change (2026-12-20, seats.h): a pad that went leaves
++     * its seat vacant, and a new one takes the first vacant seat, so the next map load hands out
++     * the same slots this refresh just did. Pads are considered in seat order. */
++    std::vector<seats::Pad> pads = pads_in_play(controllers);
++    if (seats_locked) {
++        seats::reconcile(seat_list, pads);
++    }
 +    int shared_controller_profile = profiles::get_sp_controller_profile_index();
-+    for (SDL_GameController* c : controllers) {
-+        if (c == nullptr || controller_is_benched(c) || is_assigned(c)) {
++    for (const seats::Pad& pad : pads) {
++        SDL_GameController* c = (SDL_GameController*)pad.handle;
++        if (is_assigned(c)) {
 +            continue;
 +        }
 +        size_t slot = max_num_players_supported;
@@ -707,7 +773,7 @@ index 08cb3f3..c7e4f09 100644
  InputDevice players::get_player_input_device(int player_index, bool temp_player) {
      auto player_array = PlayerState.get_player_array(temp_player);
      if (!player_array.player_is_assigned(player_index)) {
-@@ -152,6 +417,9 @@ void playerassignment::stop_and_close_modal() {
+@@ -152,6 +475,9 @@ void playerassignment::stop_and_close_modal() {
  void playerassignment::commit_player_assignment() {
      stop_and_close_modal();
  
@@ -741,3 +807,133 @@ index 7ee84ed..298e1be 100644
          // Deduce local app data path.
          PWSTR known_path = NULL;
          HRESULT result = SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, NULL, &known_path);
+diff --git a/recompinput/include/recompinput/seats.h b/recompinput/include/recompinput/seats.h
+new file mode 100644
+index 0000000..6f60bd1
+--- /dev/null
++++ b/recompinput/include/recompinput/seats.h
+@@ -0,0 +1,124 @@
++#ifndef __RECOMP_INPUT_SEATS_H__
++#define __RECOMP_INPUT_SEATS_H__
++
++/* Splitscreen seats (DK64 fork, 2026-12-20): which controller is player 1, 2, 3 and 4, fixed for a
++ * whole session.
++ *
++ * The bug: auto_assign_first_n_controllers() runs at EVERY map load (splitscreen_main.c,
++ * splitscreen_decide_player_count -> recomp_set_splitscreen_player_count), and it rebuilt slots
++ * 0..n-1 from scratch in the order of get_all_detected_controllers(). That list is rebuilt every
++ * poll by iterating an std::unordered_map keyed by joystick instance id (input_state.cpp,
++ * poll_inputs), so its order is whatever the hash table's is, not anything a player chose. The
++ * user reported (2026-12-20) that after an area change the first controller to move became
++ * player 1. That was on another PC, and no log of it survived, so the exact mechanism is not
++ * confirmed. The fix does not depend on it: from the first co-op assignment of a session, the
++ * slots come from a seat list taken once, and a map load only reads it.
++ *
++ * Seat order when the session starts: SDL's player index for each controller
++ * (SDL_GameControllerGetPlayerIndex), which is the closest thing a PC has to an N64 port. For an
++ * XInput pad it is the XInput user slot. For every other controller SDL gives the lowest free
++ * index when the pad connects, and its HIDAPI drivers show it on the pad where they can (the
++ * player lights on PS5 and Switch pads, the light-bar colour on PS4). Pads without an index
++ * come last. Ties are broken by connection order (joystick
++ * instance ids rise with each connection).
++ *
++ * Kept pure (no SDL) so tests/splitscreen_seats_test.cpp can check it standalone. A handle is the
++ * SDL_GameController pointer, which is what recompinput's PlayerArray stores. */
++
++#include <algorithm>
++#include <vector>
++
++namespace recompinput {
++    namespace seats {
++        struct Pad {
++            const void* handle;   // SDL_GameController*
++            int player_index;     // SDL_GameControllerGetPlayerIndex, -1 when the pad has none
++            int instance_id;      // SDL_JoystickInstanceID, rises with each connection
++        };
++
++        inline bool comes_before(const Pad& a, const Pad& b) {
++            const bool a_numbered = a.player_index >= 0;
++            const bool b_numbered = b.player_index >= 0;
++            if (a_numbered != b_numbered) {
++                return a_numbered;
++            }
++            if (a_numbered && a.player_index != b.player_index) {
++                return a.player_index < b.player_index;
++            }
++            return a.instance_id < b.instance_id;
++        }
++
++        inline void sort_pads(std::vector<Pad>& pads) {
++            std::stable_sort(pads.begin(), pads.end(), comes_before);
++        }
++
++        /* Seat i is player i + 1's controller. nullptr marks a vacant seat: its controller went
++         * away (unplugged, or benched by LEAVE GAME). The seat keeps its place, so nobody after it
++         * changes number when it comes back. */
++        using Seats = std::vector<const void*>;
++
++        /* The seats at the start of a session, from the connected pads in sort_pads order. */
++        inline Seats take(const std::vector<Pad>& sorted_pads) {
++            Seats seats;
++            seats.reserve(sorted_pads.size());
++            for (const Pad& p : sorted_pads) {
++                seats.push_back(p.handle);
++            }
++            return seats;
++        }
++
++        /* Brings the seats up to date with the pads in play now (sorted, benched ones left out):
++         * a seat whose pad is gone becomes vacant, and a pad with no seat takes the first vacant
++         * seat or, if there is none, a new seat at the end. A reconnected pad is a new handle
++         * (SDL opens it again), so it is treated as a new pad; with one pad missing, that puts it
++         * straight back in its own seat. Seated pads never move. Returns true if anything
++         * changed. */
++        inline bool reconcile(Seats& seats, const std::vector<Pad>& sorted_pads) {
++            bool changed = false;
++            auto in_play = [&](const void* h) {
++                for (const Pad& p : sorted_pads) {
++                    if (p.handle == h) {
++                        return true;
++                    }
++                }
++                return false;
++            };
++            for (const void*& seat : seats) {
++                if (seat != nullptr && !in_play(seat)) {
++                    seat = nullptr;
++                    changed = true;
++                }
++            }
++            for (const Pad& p : sorted_pads) {
++                if (std::find(seats.begin(), seats.end(), p.handle) != seats.end()) {
++                    continue;
++                }
++                auto vacant = std::find(seats.begin(), seats.end(), nullptr);
++                if (vacant != seats.end()) {
++                    *vacant = p.handle;
++                }
++                else {
++                    seats.push_back(p.handle);
++                }
++                changed = true;
++            }
++            return changed;
++        }
++
++        /* The pads to hand to player slots 0..n-1: occupied seats in seat order. A vacant seat is
++         * skipped, so with player 2's pad gone the remaining players still fill slots 0..n-1 (the
++         * player count drops at that map load anyway); when it comes back, the next map load puts
++         * everyone back in their own seat. */
++        inline std::vector<const void*> slot_order(const Seats& seats) {
++            std::vector<const void*> order;
++            for (const void* s : seats) {
++                if (s != nullptr) {
++                    order.push_back(s);
++                }
++            }
++            return order;
++        }
++    }
++}
++
++#endif // __RECOMP_INPUT_SEATS_H__

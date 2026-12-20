@@ -117,6 +117,14 @@ static s32 sc_race_lose_aztec(u32 f);
 static s32 sc_race_lose_caves(u32 f);
 static s32 sc_race_retry_aztec(u32 f);
 static s32 sc_cart_lose_japes(u32 f);
+static s32 sc_blast_lose_japes(u32 f);
+static s32 sc_blast_lose_aztec(u32 f);
+static s32 sc_blast_lose_galleon(u32 f);
+static s32 sc_blast_lose_factory(u32 f);
+static s32 sc_blast_lose_caves(u32 f);
+static s32 sc_blast_lose_castle(u32 f);
+static s32 sc_blast_lose_fungi(u32 f);
+static s32 sc_blast_hold_japes(u32 f);
 static s32 sc_boss_lose_factory(u32 f);
 static s32 sc_boss_lose_galleon(u32 f);
 static s32 sc_boss_lose_fungi(u32 f);
@@ -180,6 +188,14 @@ static const AtScenario s_scenarios[] = {
     { "race_lose_caves", sc_race_lose_caves, "race_lose_aztec on the Crystal Caves beetle race, as Lanky, back to Crystal Caves" },
     { "race_retry_aztec", sc_race_retry_aztec, "race_lose_aztec, but Try Again is answered with A: the race restarts with everyone back in, still as Tiny, split" },
     { "cart_lose_japes", sc_cart_lose_japes, "the Jungle Japes minecart ride from Japes: everyone in, split, as Diddy, one cart each; nobody steers, so the ride ends short of 50 coins; Try Again goes full-screen and B takes everyone out as their own Kongs" },
+    { "blast_lose_japes", sc_blast_lose_japes, "the Jungle Japes Baboon Blast from Japes: everyone in, split, as DK; the engine launches players 2-4 after the intro launches player 1; nobody aims, so each falls in turn: knocked out while others are in, the last fall takes everyone back to Japes" },
+    { "blast_lose_aztec", sc_blast_lose_aztec, "blast_lose_japes on the Angry Aztec Baboon Blast, entered from Angry Aztec and back to it" },
+    { "blast_lose_galleon", sc_blast_lose_galleon, "blast_lose_japes on the Gloomy Galleon Baboon Blast, entered from Gloomy Galleon and back to it" },
+    { "blast_lose_factory", sc_blast_lose_factory, "blast_lose_japes on the Frantic Factory Baboon Blast, entered from Frantic Factory and back to it" },
+    { "blast_lose_caves", sc_blast_lose_caves, "blast_lose_japes on the Crystal Caves Baboon Blast, entered from Crystal Caves and back to it" },
+    { "blast_lose_castle", sc_blast_lose_castle, "blast_lose_japes on the Creepy Castle Baboon Blast, entered from Creepy Castle and back to it" },
+    { "blast_lose_fungi", sc_blast_lose_fungi, "blast_lose_japes on the Fungi Forest Baboon Blast, entered from Fungi Forest and back to it" },
+    { "blast_hold_japes", sc_blast_hold_japes, "2P+: on the Japes Baboon Blast, a shot into a barrel another Kong is in waits, and goes by itself (no second press) once that barrel is free" },
 };
 #define AT_SCENARIO_COUNT ((s32)(sizeof(s_scenarios) / sizeof(s_scenarios[0])))
 
@@ -2770,6 +2786,374 @@ static s32 sc_race_retry_aztec(u32 f) { return sc_challenge(f, &s_ch_race_retry_
  * Try Again 4517 ticks after boarding, and B leaves to Jungle Japes itself (map 7). */
 static const AtChallenge s_ch_cart_lose_japes = { MAP_JAPES_MINECART, CH_VIA_LEVEL, 1, CH_END_LOSE, MAP_JAPES, 0, CH_KILL_RACE, 0, CH_PROMPT_QUIT, 0 };
 static s32 sc_cart_lose_japes(u32 f) { return sc_challenge(f, &s_ch_cart_lose_japes); }
+
+/* ---- Baboon Blast for every player (2026-12-20) ------------------------------------------------
+ * The course is entered the way the other challenge rows enter a race: a plain transition from Jungle
+ * Japes (the pad's own cutscene and transition are vanilla; what is ours starts at the map). The
+ * mod makes a course co-op with everyone as DK (map_coop_race_kong); the engine half is
+ * ss_blast_frame / ss_blast_fall (patches_ui.c) and ss_blast_fire_blocked (recomp_api.cpp).
+ *
+ * blast_lose_japes: nobody aims. Players in a barrel tap A every BB_TAP_PERIOD ticks, which in the
+ * probe runs always missed the next barrel, so each falls in turn. Every player must be launched
+ * and reach a barrel (the intro launches only player 1 - the engine launches the rest), every fall
+ * but the last must be a knock-out, and the last must take everyone back to Japes.
+ *
+ * blast_hold_japes (2P+): a shot into a barrel another Kong is in must wait, and go by itself once
+ * that barrel is free. Player 1 fires from the first barrel and, while in flight, is placed inside
+ * the barrel the flight is heading for (the second barrel: found along the measured flight
+ * direction), so that barrel really holds a Kong - unaimed shots never reach it (see above). Then
+ * player 2, launched by the engine into the first barrel, presses A once; the shot must be held
+ * while player 1 stays in the second barrel, and must go without another press once player 1 has
+ * fired out of it. */
+#define BB_LIMIT 6000            /* ticks on the course */
+#define BB_TAP_START 300         /* ticks before anyone fires: the intro and the launches */
+#define BB_TAP_PERIOD 40
+#define BB_HOLD_WATCH 90         /* ticks the held shot must stay held */
+#define BB_RELEASE_LIMIT 300     /* ticks for it to go once the target is free */
+static s32 s_bb_step;
+static u32 s_bb_t;
+static u32 s_bb_t2;
+static s32 s_bb_flew;            /* bit per player: seen in cs 0x44 (flying) */
+static s32 s_bb_inbarrel;        /* bit per player: seen in cs 0x42 (in a barrel) */
+static s32 s_bb_ko;              /* every knock-out seen */
+static Actor *s_bb_b1;
+static s32 s_bb_level;
+static s32 s_bb_course;
+static Actor *s_bb_b2;
+static f32 s_bb_px, s_bb_pz;
+
+static void at_bb_track(void) {
+    s32 p;
+    s32 any_flying = 0;
+    /* Evidence: every 5 ticks while anyone is flying, every player's position and state. */
+    for (p = 0; p < s_players; p++) {
+        Actor *a = at_player(p);
+        if (a != NULL && a->control_state == 0x44) {
+            any_flying = 1;
+        }
+    }
+    if (any_flying && (s_bb_t % 5) == 0) {
+        at_prefix(-1);
+        recomp_printf(" what=note bb t=%d", (int)s_bb_t);
+        for (p = 0; p < s_players; p++) {
+            Actor *a = at_player(p);
+            if (a != NULL) {
+                recomp_printf(" p%d=%d,%d,%d,cs%d,nc%d", (int)p, (int)a->x_position, (int)a->y_position,
+                              (int)a->z_position, (int)a->control_state, (int)a->noclip_byte);
+            }
+        }
+        recomp_printf("\n");
+    }
+    for (p = 0; p < s_players; p++) {
+        Actor *a = at_player(p);
+        if (a == NULL) {
+            continue;
+        }
+        if (a->control_state == 0x44) {
+            s_bb_flew |= 1 << p;
+        }
+        if (a->control_state == 0x42) {
+            s_bb_inbarrel |= 1 << p;
+        }
+    }
+    s_bb_ko |= at_ko_mask();
+}
+
+static Actor *at_bb_nearest_barrel(Actor *to) {
+    Actor *best = NULL;
+    f32 best_d = 0.0f;
+    u16 i;
+    for (i = 0; i < D_global_asm_807FBB34; i++) {
+        Actor *b = D_global_asm_807FB930[i].unk0;
+        f32 dx, dy, dz, d;
+        if (b == NULL || b->unk58 != ACTOR_CANNON_BARREL) {
+            continue;
+        }
+        dx = b->x_position - to->x_position;
+        dy = b->y_position - to->y_position;
+        dz = b->z_position - to->z_position;
+        d = dx * dx + dy * dy + dz * dz;
+        if (best == NULL || d < best_d) {
+            best = b;
+            best_d = d;
+        }
+    }
+    return best;
+}
+
+/* Steps 0-1, shared: into Japes, then onto the course; on arrival, check it is a co-op course with
+ * everyone as DK. Returns 1 when on the course and checked, -1 on failure, 0 while going. */
+static s32 at_bb_enter(void) {
+    s32 i;
+    switch (s_bb_step) {
+        case 0:
+            if ((s32)current_map == s_bb_level && at_gameplay_ready(s_players)) {
+                if (++s_ch_streak >= CH_READY_STREAK) {
+                    func_global_asm_805FF378((Maps)s_bb_course, 0);
+                    s_bb_step = 1;
+                    s_bb_t = 0;
+                }
+            } else {
+                s_ch_streak = 0;
+            }
+            if (s_bb_t > CH_ARRIVE_LIMIT) {
+                at_check(-1, "reached_level", 0, current_map, s_bb_level);
+                return -1;
+            }
+            return 0;
+        case 1:
+            if ((s32)current_map == s_bb_course && !(D_global_asm_8076A0B1 & 1) && at_player(0) != NULL) {
+                at_check(-1, "course_arrived", 1, current_map, s_bb_course);
+                at_check(-1, "course_player_count", (s32)cc_number_of_players == s_players, cc_number_of_players, s_players);
+                for (i = 0; i < s_players; i++) {
+                    at_check(i, "course_has_actor", at_player(i) != NULL, 0, 1);
+                    if (s_players >= 2) {
+                        at_check(i, "course_kong_is_dk", current_character_index[i] == 0, current_character_index[i], 0);
+                    }
+                }
+                at_check(-1, "nobody_out_at_start", at_ko_mask() == 0, at_ko_mask(), 0);
+                s_bb_step = 2;
+                s_bb_t = 0;
+                return s_failed ? -1 : 1;
+            }
+            if (s_bb_t > CH_ARRIVE_LIMIT) {
+                at_check(-1, "course_arrived", 0, current_map, s_bb_course);
+                return -1;
+            }
+            return 0;
+    }
+    return 1;
+}
+
+static void at_bb_start(s32 level, s32 course) {
+    s_bb_level = level;
+    s_bb_course = course;
+    s_bb_step = 0;
+    s_bb_t = 0;
+    s_bb_t2 = 0;
+    s_ch_streak = 0;
+    s_bb_flew = 0;
+    s_bb_inbarrel = 0;
+    s_bb_ko = 0;
+    s_bb_b1 = NULL;
+    s_bb_b2 = NULL;
+    func_global_asm_805FF378((Maps)level, 0);
+}
+
+static s32 at_bb_popcount(s32 m) {
+    s32 n = 0;
+    while (m) {
+        n += m & 1;
+        m >>= 1;
+    }
+    return n;
+}
+
+static s32 sc_blast_lose(u32 f, s32 level, s32 course) {
+    s32 i, r;
+    s32 all = (1 << s_players) - 1;
+    if (f == 0) {
+        at_bb_start(level, course);
+        return 0;
+    }
+    at_pads_neutral();
+    s_bb_t++;
+    if (s_bb_step < 2) {
+        r = at_bb_enter();
+        return (r < 0) ? 1 : 0;
+    }
+    if ((s32)current_map != s_bb_course) {
+        /* The course is over: judge what happened on it. */
+        at_check(-1, "intro_launched_player_1", (s_bb_flew & 1) != 0, s_bb_flew, 1);
+        if (s_players >= 2) {
+            at_check(-1, "every_player_launched", s_bb_flew == all, s_bb_flew, all);
+            at_check(-1, "every_player_reached_a_barrel", s_bb_inbarrel == all, s_bb_inbarrel, all);
+            /* The last one to fall is never marked out: that fall runs the exit. */
+            at_check(-1, "all_but_last_knocked_out", at_bb_popcount(s_bb_ko) == s_players - 1, s_bb_ko, all);
+        }
+        at_check(-1, "exit_to_level", (s32)current_map == s_bb_level, current_map, s_bb_level);
+        return 1;
+    }
+    at_bb_track();
+    if (s_players >= 2 && at_bb_popcount(s_bb_ko) == s_players) {
+        at_check(-1, "no_exit_while_others_in", 0, s_bb_ko, all);
+        return 1;
+    }
+    if (s_bb_t >= BB_TAP_START) {
+        for (i = 0; i < s_players; i++) {
+            Actor *a = at_player(i);
+            if (a != NULL && a->control_state == 0x42) {
+                at_pad(i, at_tap(s_bb_t + 7 * i, BB_TAP_PERIOD, 3, A_BUTTON), 0, 0);
+            }
+        }
+    }
+    if (s_bb_t > BB_LIMIT) {
+        at_check(-1, "course_ended", 0, s_bb_t, BB_LIMIT);
+        return 1;
+    }
+    return 0;
+}
+static s32 sc_blast_lose_japes(u32 f) { return sc_blast_lose(f, MAP_JAPES, MAP_JAPES_BARREL_BLAST); }
+static s32 sc_blast_lose_aztec(u32 f) { return sc_blast_lose(f, MAP_AZTEC, MAP_AZTEC_BARREL_BLAST); }
+static s32 sc_blast_lose_galleon(u32 f) { return sc_blast_lose(f, MAP_GALLEON, MAP_GALLEON_BARREL_BLAST); }
+static s32 sc_blast_lose_factory(u32 f) { return sc_blast_lose(f, MAP_FACTORY, MAP_FACTORY_BARREL_BLAST); }
+static s32 sc_blast_lose_caves(u32 f) { return sc_blast_lose(f, MAP_CAVES, MAP_CAVES_BARREL_BLAST); }
+static s32 sc_blast_lose_castle(u32 f) { return sc_blast_lose(f, MAP_CASTLE, MAP_CASTLE_BARREL_BLAST); }
+static s32 sc_blast_lose_fungi(u32 f) { return sc_blast_lose(f, MAP_FUNGI, MAP_FUNGI_BARREL_BLAST); }
+
+static s32 sc_blast_hold_japes(u32 f) {
+    Actor *p0, *p1;
+    s32 r;
+    if (f == 0) {
+        if (s_players < 2) {
+            at_prefix(-1);
+            recomp_printf(" what=note single_player=1 nothing_to_test=1\n");
+            return 1;
+        }
+        at_bb_start(MAP_JAPES, MAP_JAPES_BARREL_BLAST);
+        return 0;
+    }
+    at_pads_neutral();
+    s_bb_t++;
+    if (s_bb_step < 2) {
+        r = at_bb_enter();
+        return (r < 0) ? 1 : 0;
+    }
+    at_bb_track();
+    p0 = at_player(0);
+    p1 = at_player(1);
+    if (p0 == NULL || p1 == NULL) {
+        at_check(-1, "players_present", 0, (p0 != NULL) + (p1 != NULL), 2);
+        return 1;
+    }
+    if ((s32)current_map != MAP_JAPES_BARREL_BLAST) {
+        at_check(-1, "course_still_on", 0, current_map, MAP_JAPES_BARREL_BLAST);
+        return 1;
+    }
+    s_bb_t2++;
+    switch (s_bb_step) {
+        case 2:
+            /* Player 1 in the first barrel, from the intro. */
+            if (p0->control_state == 0x42) {
+                s_bb_b1 = at_bb_nearest_barrel(p0);
+                at_check(0, "intro_put_player_1_in_a_barrel", s_bb_b1 != NULL, (s32)s_bb_t, CH_ARRIVE_LIMIT);
+                s_bb_step = 3;
+                s_bb_t2 = 0;
+            } else if (s_bb_t > CH_ARRIVE_LIMIT) {
+                at_check(0, "intro_put_player_1_in_a_barrel", 0, p0->control_state, 0x42);
+                return 1;
+            }
+            return 0;
+        case 3:
+            /* Settle, then fire once. */
+            if (s_bb_t2 >= 60 && s_bb_t2 < 63) {
+                at_pad(0, A_BUTTON, 0, 0);
+            }
+            if (p0->control_state == 0x44) {
+                s_bb_px = p0->x_position;
+                s_bb_pz = p0->z_position;
+                s_bb_step = 4;
+                s_bb_t2 = 0;
+            } else if (s_bb_t2 > 200) {
+                at_check(0, "player_1_fired", 0, p0->control_state, 0x44);
+                return 1;
+            }
+            return 0;
+        case 4: {
+            /* Second frame of flight: the direction, and the barrel along it. */
+            f32 hx = p0->x_position - s_bb_px;
+            f32 hz = p0->z_position - s_bb_pz;
+            f32 best = 0.0f;
+            u16 i;
+            if (s_bb_t2 < 2) {
+                return 0;
+            }
+            for (i = 0; i < D_global_asm_807FBB34; i++) {
+                Actor *b = D_global_asm_807FB930[i].unk0;
+                f32 vx, vz, along, cross;
+                if (b == NULL || b == s_bb_b1 || b->unk58 != ACTOR_CANNON_BARREL) {
+                    continue;
+                }
+                vx = b->x_position - s_bb_b1->x_position;
+                vz = b->z_position - s_bb_b1->z_position;
+                along = vx * hx + vz * hz;
+                cross = vx * hz - vz * hx;
+                if (along > 0.0f && cross * cross < 0.09f * along * along && (s_bb_b2 == NULL || along < best)) {
+                    s_bb_b2 = b;
+                    best = along;
+                }
+            }
+            at_check(0, "second_barrel_found", s_bb_b2 != NULL, (s32)hx, (s32)hz);
+            if (s_bb_b2 == NULL) {
+                return 1;
+            }
+            at_prefix(0);
+            recomp_printf(" what=note second_barrel=%d,%d,%d dir=%d,%d\n", (int)s_bb_b2->x_position,
+                          (int)s_bb_b2->y_position, (int)s_bb_b2->z_position, (int)hx, (int)hz);
+            s_bb_step = 5;
+            s_bb_t2 = 0;
+            return 0;
+        }
+        case 5:
+            /* Into the second barrel: placed at it while still flying (setup, not under test). */
+            if (p0->control_state == 0x42) {
+                at_check(0, "player_1_caught_by_second_barrel", 1, (s32)s_bb_t2, 30);
+                s_bb_step = 6;
+                s_bb_t2 = 0;
+                return 0;
+            }
+            if (s_bb_t2 > 30 || p0->control_state != 0x44) {
+                at_check(0, "player_1_caught_by_second_barrel", 0, p0->control_state, 0x42);
+                return 1;
+            }
+            p0->x_position = s_bb_b2->x_position;
+            p0->y_position = s_bb_b2->y_position;
+            p0->z_position = s_bb_b2->z_position;
+            return 0;
+        case 6:
+            /* The engine launches player 2 into the first barrel, now free. */
+            if (p1->control_state == 0x42 && at_bb_nearest_barrel(p1) == s_bb_b1) {
+                at_check(1, "player_2_launched_into_first_barrel", 1, (s32)s_bb_t2, 600);
+                s_bb_step = 7;
+                s_bb_t2 = 0;
+            } else if (s_bb_t2 > 600) {
+                at_check(1, "player_2_launched_into_first_barrel", 0, p1->control_state, 0x42);
+                return 1;
+            }
+            return 0;
+        case 7:
+            /* One press from player 2, aimed at the barrel player 1 is in. */
+            if (s_bb_t2 >= 40 && s_bb_t2 < 43) {
+                at_pad(1, A_BUTTON, 0, 0);
+            }
+            if (s_bb_t2 >= 43 && p1->control_state != 0x42) {
+                at_check(1, "shot_held_while_target_busy", 0, (s32)(s_bb_t2 - 43), BB_HOLD_WATCH);
+                return 1;
+            }
+            if (s_bb_t2 >= 43 + BB_HOLD_WATCH) {
+                at_check(1, "shot_held_while_target_busy", 1, BB_HOLD_WATCH, BB_HOLD_WATCH);
+                at_check(0, "player_1_still_in_second_barrel", p0->control_state == 0x42, p0->control_state, 0x42);
+                s_bb_step = 8;
+                s_bb_t2 = 0;
+            }
+            return 0;
+        case 8:
+            /* Player 1 fires out of the second barrel; player 2 presses nothing more. */
+            if (s_bb_t2 < 3) {
+                at_pad(0, A_BUTTON, 0, 0);
+            }
+            if (p1->control_state == 0x44) {
+                at_check(1, "held_shot_went_when_free", 1, (s32)s_bb_t2, BB_RELEASE_LIMIT);
+                return 1;
+            }
+            if (s_bb_t2 > BB_RELEASE_LIMIT) {
+                at_check(1, "held_shot_went_when_free", 0, p1->control_state, 0x44);
+                return 1;
+            }
+            return 0;
+    }
+    return 1;
+}
 
 /* ---- driver ----------------------------------------------------------- */
 /* Limits in game ticks. dk64recomp_every_frame runs once per game logic tick, about 30 a second

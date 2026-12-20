@@ -218,6 +218,73 @@ static u8 ss_void_inside(SsTrigItem *t, Actor *pl) {
     return FALSE;
 }
 
+/* Bit i set for each player inside a trigger zone that holds an action of `type` whose first
+ * argument is arg0 - the same cylinder test as ss_void_respawn's. */
+static u8 ss_zone_mask(s16 type, s16 arg0) {
+    u8 mask = 0;
+    s32 i;
+    s32 j;
+    s32 k;
+
+    if ((D_global_asm_80755A14 == NULL) || (D_global_asm_80755A14->data == NULL)) {
+        return 0;
+    }
+    for (j = 0; j < D_global_asm_80755A14->count; j++) {
+        SsTrigItem *t = &D_global_asm_80755A14->data[j];
+        for (k = 0; (k < t->unkE) && (k < 4); k++) {
+            if ((t->data[k].type == type) && ((s16)t->data[k].args[0] == arg0)) {
+                for (i = 0; (i < cc_number_of_players) && (i < 4); i++) {
+                    Actor *pl = character_change_array[i].playerPointer;
+                    if (character_change_array[i].does_player_exist && (pl != NULL) && ss_void_inside(t, pl)) {
+                        mask |= (u8)(1 << i);
+                    }
+                }
+                break;
+            }
+        }
+    }
+    return mask;
+}
+
+/* Trigger action type 12 is message 4 to the loading-zone controller (D_global_asm_807557A0[12] =
+ * {0xC, msg 4}, done/triggers.c:62): the Baboon Blast fall zone. See ss_blast_fall (patches_ui.c). */
+#define SS_FALL_TRIGGER_ACTION 12
+s32 ss_blast_fall(u8 mask);
+
+/* Turn Baboon Blast fall zones back on after a knock-out. On Galleon and Castle the zone carries a
+ * second action, type 6 = {0xA, msg 2}: message 2 to the trigger handler, whose 8072E868 answers
+ * it with 8072EC94(id, 0) - the zone switches itself off when it fires (done/triggers.c:197-204).
+ * Single player never notices, because the fall leaves the course. In co-op the first fall is a
+ * knock-out, so the second faller entered a dead zone and hung in flight at the water's surface
+ * (blast_lose_galleon 2P, 2026-12-20: ev=trigmiss ... active=0 types=12,6, player 2 at
+ * (2084,-39,1067) in cs 0x44 for 2000 ticks). Japes, Aztec, Factory and Fungi have type 12 alone.
+ * Only a zone that started active is re-armed, so this restores the course's opening state and
+ * never switches on a zone the course meant to keep off. Called every frame on a course in co-op
+ * while somebody is still in (ss_blast_frame) - message 2 is handled a frame or so after the
+ * fall, so the re-arm has to follow it rather than run inside the fall itself. */
+void ss_blast_rearm_falls(void) {
+    s32 j;
+    s32 k;
+
+    if ((D_global_asm_80755A14 == NULL) || (D_global_asm_80755A14->data == NULL)) {
+        return;
+    }
+    for (j = 0; j < D_global_asm_80755A14->count; j++) {
+        SsTrigItem *t = &D_global_asm_80755A14->data[j];
+        if (t->active || !t->default_active_state) {
+            continue;
+        }
+        for (k = 0; (k < t->unkE) && (k < 4); k++) {
+            if (t->data[k].type == SS_FALL_TRIGGER_ACTION) {
+                t->active = 1;
+                recomp_printf("[SS] t=0 m=%d np=%d p=* ev=blast what=rearm xyz=%d,%d,%d\n",
+                    (int)current_map, (int)cc_number_of_players, (int)t->x, (int)t->y, (int)t->z);
+                break;
+            }
+        }
+    }
+}
+
 /* The last exit a void respawn served and when (object_timer), for the duplicate-message guard. */
 static s16 ss_void_last_exit = -1;
 static u32 ss_void_last_frame = 0;
@@ -420,6 +487,16 @@ RECOMP_PATCH void func_global_asm_8068AD7C(void) {
             break;
         case 0x4:
             if (!(global_properties_bitfield & 0x400)) {
+                /* SS-INSTR BEGIN */
+                /* Adventure splitscreen on a Baboon Blast course: a fall knocks that player out
+                 * while anyone else is still in, instead of sending everybody back to the level.
+                 * ss_blast_fall says FALSE (run this exit) everywhere else, for a win, and for the
+                 * last player still in. */
+                if (ss_adventure_splitscreen() &&
+                    ss_blast_fall(ss_zone_mask(SS_FALL_TRIGGER_ACTION, (s16)temp_s0->unk0))) {
+                    break;
+                }
+                /* SS-INSTR END */
                 switch (temp_s0->unk4) {
                     case 1:
                         setIntroStoryPlaying(2U);

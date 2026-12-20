@@ -1793,12 +1793,44 @@ before_vram = 0x806801A0
 text = """{
     extern int32_t ss_adv_split(uint8_t*);
     extern int32_t ss_player_index_of(uint8_t*, gpr);
+    extern uint32_t ss_blast_pending_press(uint8_t*, gpr);
     if (ss_adv_split(rdram)) {
         gpr ss_aad = (gpr)(int32_t)MEM_W(0x174, (gpr)(int32_t)MEM_W(0x0, (int32_t)0x807FBB40));
         gpr ss_occ = (gpr)(int32_t)MEM_W(0x0, ss_aad);                   /* aaD->unk0: the Kong in the barrel */
         int32_t ss_p = ss_player_index_of(rdram, ss_occ);
         if (ss_p > 0) {
             ctx->r10 = (gpr)MEM_HU(0x0, (int32_t)(0x807FD63C + ss_p * 0x34)); /* D_807FD610[p].unk2C */
+        }
+        /* A shot held back by the 0x806801C8 hook (co-op Baboon Blast) is pressed again here
+         * every frame until it goes - see ss_blast_pending_press. */
+        ctx->r10 |= (gpr)ss_blast_pending_press(rdram, (gpr)(int32_t)MEM_W(0x0, (int32_t)0x807FBB40));
+    }
+}"""
+
+# Co-op Baboon Blast (2026-12-20): hold the shot while the barrel it aims at is busy. The shot
+# decision is `bne $t5, $zero, L_80680360` at 0x806801C8, with $t5 = aaD->0x1A, the barrel's
+# cool-down, on both paths in: the A|B|Z press (0x806801A8, bnel delay slot of 0x806801A4) and the
+# automatic barrel, type aaD->0x1C == 3 (0x806801BC). Non-zero skips the shot for this frame, as
+# the cool-down does. The automatic barrel re-decides every frame, so it fires the first frame the
+# target is free; a press is a one-frame edge, so a held press is remembered
+# (ss_blast_note_press, $t4 = the A|B|Z bits, zero on the automatic path) and pressed again by the
+# 0x806801A0 hook until the shot goes. 0x806801C8 is not a label or a delay slot (0x806801C4 is
+# addiu $a2). See ss_blast_fire_blocked (recomp_api.cpp) for what "busy" means and why.
+[[patches.hook]]
+func = "func_global_asm_8067FB6C"
+before_vram = 0x806801C8
+text = """{
+    extern int32_t ss_blast_fire_blocked(uint8_t*, gpr);
+    extern void ss_blast_note_press(uint8_t*, gpr, int32_t);
+    if (ctx->r13 == 0) {
+        gpr ss_b = (gpr)(int32_t)MEM_W(0x0, (int32_t)0x807FBB40);
+        if (ss_blast_fire_blocked(rdram, ss_b)) {
+            ctx->r13 = 1;
+            if (ctx->r12 != 0) {
+                ss_blast_note_press(rdram, ss_b, 1); /* $t4 = A|B|Z: a press, not the auto barrel */
+            }
+        } else {
+            ss_blast_note_press(rdram, ss_b, 0);
         }
     }
 }"""

@@ -1836,6 +1836,154 @@ extern "C" uint32_t ss_players_near_mask(uint8_t* rdram, gpr actor, float radius
     return mask;
 }
 
+/* Co-op Baboon Blast: should this cannon barrel hold its shot? (2026-12-20)
+ *
+ * A cannon barrel (ACTOR_CANNON_BARREL, behaviour 8067FB6C) holds one Kong: it takes its occupant
+ * from a collision while idle (cs 0) and then turns itself non-solid (noclip_byte 1), so a Kong
+ * fired into a barrel someone else is in flies through it and falls - measured, autotest
+ * blast_probe experiment 3. With several players on one course that would knock out whoever is
+ * faster than the player ahead. So in co-op on a course a shot waits while the barrel it aims at is
+ * busy (not idle: occupied, or still returning from firing) or another Kong is still flying the
+ * same line towards it. Manual and automatic barrels both pass the one test at 0x806801C8
+ * (us.toml), so both wait; the press is simply not taken yet.
+ *
+ * The target is the nearest other cannon barrel ahead along the barrel's heading (yaw +0xE6,
+ * 4096 to a turn; x follows sin, z follows cos), inside a corridor that widens with distance. A
+ * barrel with nothing ahead (the last one, aimed at the Golden Banana) never waits. Courses only:
+ * the seven Baboon Blast maps. Log: ev=blast what=hold (when a hold starts) / what=release. */
+extern "C" int32_t ss_blast_fire_blocked(uint8_t* rdram, gpr barrel) {
+    static gpr s_held = 0;
+    int32_t m = MEM_W(0x0, (int32_t)0x8076A0A8);   /* current_map */
+    int32_t n = MEM_BU(0x0, (int32_t)0x807FC928);  /* cc_number_of_players */
+    gpr arr = (gpr)(int32_t)MEM_W(0x0, (int32_t)0x807FC924);
+    if (barrel == 0 || arr == 0 || n < 2 || !ss_adv_split(rdram)) {
+        return 0;
+    }
+    if (!(m == 0x25 || m == 0x29 || m == 0x36 || m == 0x6E || m == 0xBA || m == 0xBB || m == 0xBC)) {
+        return 0;
+    }
+    const float bx = ss_f32_at(rdram, barrel, 0x7C);
+    const float bz = ss_f32_at(rdram, barrel, 0x84);
+    const int32_t yaw = MEM_HU(0xE6, barrel) & 0xFFF;
+    const float ang = (float)yaw * (6.2831853f / 4096.0f);
+    const float hx = std::sin(ang);
+    const float hz = std::cos(ang);
+    gpr aad = (gpr)(int32_t)MEM_W(0x174, barrel);
+    gpr occ = aad ? (gpr)(int32_t)MEM_W(0x0, aad) : 0;
+
+    /* The target: nearest barrel ahead, within the corridor. */
+    gpr target = 0;
+    float target_along = 0.0f;
+    int32_t count = MEM_HU(0x0, (int32_t)0x807FBB34);
+    for (int32_t i = 0; i < count; i++) {
+        gpr a = (gpr)(int32_t)MEM_W(0x0, (int32_t)(0x807FB930 + i * 8));
+        if (a == 0 || a == barrel || MEM_W(0x58, a) != 0x11) {   /* ACTOR_CANNON_BARREL */
+            continue;
+        }
+        float vx = ss_f32_at(rdram, a, 0x7C) - bx;
+        float vz = ss_f32_at(rdram, a, 0x84) - bz;
+        float along = vx * hx + vz * hz;
+        float perp = std::fabs(vx * hz - vz * hx);
+        if (along > 60.0f && perp < 120.0f + along * 0.15f && (target == 0 || along < target_along)) {
+            target = a;
+            target_along = along;
+        }
+    }
+    const char* why = nullptr;
+    if (target != 0 && MEM_BU(0x154, target) != 0) {
+        why = "busy";
+    }
+    for (int i = 0; target != 0 && why == nullptr && i < n && i < 4; i++) {
+        gpr e = arr + (gpr)i * 0x2F0;
+        gpr pl = MEM_BU(0x0, e) ? (gpr)(int32_t)MEM_W(0x4, e) : 0;
+        if (pl == 0 || pl == occ || MEM_BU(0x154, pl) != 0x44) {           /* flying */
+            continue;
+        }
+        float vx = ss_f32_at(rdram, pl, 0x7C) - bx;
+        float vz = ss_f32_at(rdram, pl, 0x84) - bz;
+        float along = vx * hx + vz * hz;
+        float perp = std::fabs(vx * hz - vz * hx);
+        if (along > -60.0f && along < target_along + 150.0f && perp < 200.0f + along * 0.15f) {
+            why = "flyer";
+        }
+    }
+    if (why != nullptr && s_held != barrel) {
+        s_held = barrel;
+        ss_push_s("[SS] t=0 m="); ss_push_i(m);
+        ss_push_s(" np=");        ss_push_i(n);
+        ss_push_s(" p=");         ss_push_i(ss_player_index_of(rdram, occ));
+        ss_push_s(" ev=blast what=hold why="); ss_push_s(why);
+        ss_push_s(" yaw=");       ss_push_i(yaw);
+        ss_push_s(" from=");      ss_push_i((int32_t)bx); ss_push_c(','); ss_push_i((int32_t)bz);
+        ss_push_s(" target=");    ss_push_i((int32_t)ss_f32_at(rdram, target, 0x7C)); ss_push_c(',');
+        ss_push_i((int32_t)ss_f32_at(rdram, target, 0x84));
+        ss_push_c((char)10);
+    } else if (why == nullptr && s_held == barrel) {
+        s_held = 0;
+        ss_push_s("[SS] t=0 m="); ss_push_i(m);
+        ss_push_s(" np=");        ss_push_i(n);
+        ss_push_s(" p=");         ss_push_i(ss_player_index_of(rdram, occ));
+        ss_push_s(" ev=blast what=release");
+        ss_push_c((char)10);
+    }
+    return why != nullptr;
+}
+
+/* A manual barrel's shot is a newly-pressed A|B|Z (D_807FD610[p].unk2C), one frame long, so a shot
+ * held by ss_blast_fire_blocked would be dropped and the player would have to press again once
+ * the way is clear - a barrel that seems to ignore them. The press is remembered instead, per
+ * barrel and occupant, and re-presented every frame (the 0x806801A0 hook) until the shot goes.
+ * The occupant, the map and the barrel's occupied state (cs 1) must still match, so a pending shot
+ * never outlives its Kong's stay in the barrel. */
+struct SsBlastPending { gpr barrel; gpr occ; int32_t map; };
+static SsBlastPending s_blast_pending[4];
+
+static gpr ss_blast_occupant(uint8_t* rdram, gpr barrel) {
+    gpr aad = (gpr)(int32_t)MEM_W(0x174, barrel);
+    return aad ? (gpr)(int32_t)MEM_W(0x0, aad) : 0;
+}
+
+/* From the 0x806801C8 hook: held = 1 when a press was just held back, 0 when the shot goes. */
+extern "C" void ss_blast_note_press(uint8_t* rdram, gpr barrel, int32_t held) {
+    int32_t m = MEM_W(0x0, (int32_t)0x8076A0A8);
+    gpr occ = ss_blast_occupant(rdram, barrel);
+    int free_slot = -1;
+    for (int i = 0; i < 4; i++) {
+        if (s_blast_pending[i].barrel == barrel) {
+            if (!held) {
+                s_blast_pending[i].barrel = 0;
+            } else {
+                s_blast_pending[i].occ = occ;
+                s_blast_pending[i].map = m;
+            }
+            return;
+        }
+        if (s_blast_pending[i].barrel == 0 && free_slot < 0) {
+            free_slot = i;
+        }
+    }
+    if (held && free_slot >= 0) {
+        s_blast_pending[free_slot] = { barrel, occ, m };
+    }
+}
+
+/* From the 0x806801A0 hook: the button bits to add to this frame's press, 0 if none pending. */
+extern "C" uint32_t ss_blast_pending_press(uint8_t* rdram, gpr barrel) {
+    int32_t m = MEM_W(0x0, (int32_t)0x8076A0A8);
+    for (int i = 0; i < 4; i++) {
+        if (s_blast_pending[i].barrel != barrel) {
+            continue;
+        }
+        if (s_blast_pending[i].map != m || MEM_BU(0x154, barrel) != 1 ||
+            ss_blast_occupant(rdram, barrel) != s_blast_pending[i].occ) {
+            s_blast_pending[i].barrel = 0;
+            return 0;
+        }
+        return 0x8000; /* A */
+    }
+    return 0;
+}
+
 /* The in-use player (does_player_exist) whose CAMERA eye, character_change_array[i].look_at_eye
  * at +0x210/+0x214/+0x218, is nearest (x, y, z), else -1. Host twin of ss_nearest_listener
  * (patches_ui.c), used by the single-voice path func_global_asm_8060956C. */
@@ -2324,9 +2472,15 @@ extern "C" void recomp_splitscreen_take_left_slot(uint8_t* rdram, recomp_context
     _return(ctx, (s32)slot);
 }
 
-/* The session is over (main menu): every benched controller is back in play. */
+/* The session is over (main menu): every benched controller is back in play, and the next
+ * session takes its own seats (2026-12-20, recompinput/seats.h). Seats are taken by the first
+ * co-op auto-assignment after this: for Adventure, the first splitscreen area after a save file is
+ * started, so whichever controllers are on when Adventure is chosen keep their player numbers
+ * until the main menu. Before seats, every map load re-derived players 1-4 from SDL's detection
+ * order, and the user saw player 1 change hands after an area change. */
 extern "C" void recomp_splitscreen_clear_left(uint8_t* rdram, recomp_context* ctx) {
     recompinput::players::clear_benched_players();
+    recompinput::players::release_seats();
     splitscreen_last_left_slot = -1;
 }
 

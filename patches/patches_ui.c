@@ -3675,6 +3675,7 @@ static void ss_respawn_track(u8 new_map); /* co-op respawn points, defined below
 
 /* Once per frame, from the game update. */
 static void ss_relay_frame(u8 new_map); /* minigame relay bookkeeping, further down */
+static void ss_blast_frame(u8 new_map); /* co-op Baboon Blast, further down */
 
 /* Set while a map load is pending (D_global_asm_8076A0B1 bit 1, see ss_pause_update). */
 static u8 ss_pause_load_seen;
@@ -3715,6 +3716,7 @@ void ss_pause_update(void) {
     ss_relay_frame(new_map);
     if (ss_adventure_splitscreen()) {
         ss_respawn_track(new_map);
+        ss_blast_frame(new_map);
     }
     if (!ss_adventure_splitscreen() || (is_cutscene_active == 1) || ss_try_again_up()) {
         ss_pause_close_all(!ss_adventure_splitscreen() ? "mode" : (is_cutscene_active == 1) ? "cutscene" : "tryagain");
@@ -4281,6 +4283,575 @@ static void ss_knock_out(Actor *pl, s32 idx, const char *why) {
             (int)current_map, (int)cc_number_of_players, (int)idx, why, (int)ss_others_in(-1));
     }
 }
+
+/* --- Baboon Blast for every player (2026-12-20) ---------------------------------------------
+ *
+ * User: "If someone uses a DK barrel blast pad, it should run in split screen like other mini
+ * games where if you fail your screen turns black until all players fail or someone wins. It
+ * should also work as long as the player standing on the pad is DK". The pad's own condition
+ * (prop script condition 0x12) already passes when ANY DK is locked on it; the mod lists the seven
+ * courses in map_coop_race_kong, so everyone enters as DK and the course is a co-op map. What a
+ * course does with more than one Kong had to be measured (autotest blast_probe, Japes, 2026-12-20):
+ *
+ *   START. Only player 1 is ever launched: the intro cutscene's sub-op 0 (80627F04 case 0) writes
+ *     gPlayerPointer's PaaD launch block (0x6C speed f32, 0x70 yaw s16, 0x74 vertical f32) and
+ *     calls setAction(0x17) for player 1 alone. Everyone spawns on one point, and in 2P player 1's
+ *     launch died on its first frame (cs 0x44 -> 0x1E, the flight handler 806D91A4 seeing unkFC):
+ *     player 2, standing in the same spot, is a wall to it. unkFC is the OR of the actor-vs-actor
+ *     wall test, and that test skips any actor whose noclip_byte is 1 (code_7BBD0.c:40). With
+ *     player 2 at noclip_byte 1 player 1 flew into the barrel (probe experiment 4). But 1 also
+ *     drops the floor on some courses: on Factory a waiting player at 1 fell through the spawn the
+ *     moment it was set (blast_lose_factory 2P, y 468 -> 0, knocked out before ever being launched),
+ *     while on Japes it stood. A Kong's own value is 0x3C (806C8D20, "normal collision").
+ *   BARRELS hold one Kong. The cannon barrel (ACTOR_CANNON_BARREL, behaviour 8067FB6C) takes its
+ *     occupant from a collision while idle (cs 0), then sets noclip_byte 1 itself, so a second Kong
+ *     arriving flies through it and falls (probe experiment 3: player 2 launched 20 ticks after
+ *     player 1, missed the barrel that had risen with player 1 inside, and fell).
+ *   FALLING ends the course for everyone. Six courses use a trigger with action type 12, message 4
+ *     to the loading-zone controller, which calls 805FF9AC (patches_lightning.c, case 4). A zone
+ *     fires only when someone ENTERS it (activation type 0, the not_in_zone edge, ORed over every
+ *     player), so a Kong left standing inside one would keep it occupied for everyone else. On
+ *     Galleon and Castle the zone also switches itself off when it fires (a second action, type 6;
+ *     ss_blast_rearm_falls), so in co-op the second faller sat in the water in flight state for
+ *     2000 ticks (blast_lose_galleon 2P). Neither zone reaches the spawn: Galleon's fired with the
+ *     faller at y ~40 (spawn 219), Castle's at y ~175 (spawn 215). Crystal Caves has no zone: a
+ *     prop script (80645700) watches player 1 alone - 200 units below the last barrel, or y < 10 -
+ *     and sends everyone out. Win and loss leave the same way: the Golden Banana is collected in
+ *     flight and the winner falls afterwards.
+ *
+ * So, in co-op on a course:
+ *   - players 2-4 wait on the spawn, frozen (SS_PAUSE_FREEZE_BIT), and each is launched the way
+ *     the intro launched player 1 - the same launch block, copied from player 1's PaaD on the
+ *     frame player 1 entered cs 0x44 - once the first barrel (the one nearest the spawn) has been
+ *     idle for SS_BB_IDLE_FRAMES with nobody flying near it;
+ *   - while a launch is leaving the spawn (the intro's, from the course's first frame, and each of
+ *     ours) everyone else standing there - waiting or knocked out - is non-solid (noclip_byte 1)
+ *     and pinned where they stand, so they neither stop the launch nor fall; afterwards they get
+ *     their normal collision back (ss_bb_window);
+ *   - the window opens SS_BB_PRELAUNCH frames before each launch of ours, as the intro's is open
+ *     from the course's first frame: opened on the launch's own frame it was too late, and every
+ *     launch made with another Kong on the spawn died there (cs 0x44 -> 0x1E). A launch that
+ *     dies on the spawn anyway is made again (what=relaunch);
+ *   - frozen players do not count as inside a trigger zone on a course (the mod's 8072EA90 patch,
+ *     trigger_skips_player), and a fall zone that switched itself off is switched back on while
+ *     anyone is still in;
+ *   - a fall knocks the faller out (ss_blast_fall, and the 80645700 patch on Caves) while anyone
+ *     else is still in; the last fall, or any fall once a Golden Banana has been collected on this
+ *     course, runs the vanilla exit;
+ *   - a barrel will not fire into a barrel another Kong is using (us.toml hook at 0x806801C8,
+ *     ss_blast_fire_blocked in recomp_api.cpp) - the shot waits instead.
+ * Log: ev=blast what=intro|launch|relaunch|rearm|exit. */
+#define SS_BB_CS_FLYING 0x44
+#define SS_BB_IDLE_FRAMES 15
+#define SS_BB_NEAR_FIRST 700.0f  /* a Kong flying this close to the first barrel blocks a launch */
+#define SS_BB_CLEAR 150.0f       /* a launch has left the spawn once this far from it */
+#define SS_BB_WINDOW_MAX 45      /* frames a launch window may stay open after its launch */
+#define SS_BB_CS_IN_BARREL 0x42
+#define SS_BB_RETRIES 3          /* relaunches after a launch that died on the spawn */
+#define SS_BB_PRELAUNCH 4        /* frames the others are non-solid before a launch goes */
+
+void ss_blast_rearm_falls(void); /* patches_lightning.c */
+
+static u8 ss_bb_have_launch;     /* player 1's intro launch has been seen; ss_bb_launch holds it */
+static u8 ss_bb_launch[12];      /* PaaD 0x6C-0x77 at that launch */
+static f32 ss_bb_spawn[3];       /* player 1's position on the last frame before it */
+static Actor *ss_bb_first;       /* the barrel nearest the spawn: the one the launch aims at */
+static u8 ss_bb_started;         /* bit per player: launched (player 1 by the intro) */
+static u8 ss_bb_idle;            /* frames the first barrel has been free */
+static u32 ss_bb_gb_entry;       /* Golden Bananas on the records when the course loaded */
+static u32 ss_bb_last_knock;     /* object_timer of the last fall knock-out */
+static u8 ss_bb_window;          /* a launch is leaving the spawn: the others are non-solid */
+static s8 ss_bb_launcher;        /* whose launch (0 = the intro) */
+static u8 ss_bb_window_age;      /* frames since our launch (not counted for the intro) */
+static u8 ss_bb_pinned;          /* bit per player pinned by the window */
+static f32 ss_bb_pin[4][3];
+static f32 ss_bb_cave_y[4];      /* Crystal Caves: each player's last barrel height (80645700) */
+static u8 ss_bb_retries[4];      /* relaunches so far, per player */
+static s8 ss_bb_prelaunch;       /* the player whose launch is waiting out SS_BB_PRELAUNCH, or -1 */
+static u8 ss_bb_prelaunch_age;
+
+static u8 ss_map_is_baboon_blast(Maps map) {
+    switch (map) {
+        case MAP_JAPES_BARREL_BLAST:
+        case MAP_AZTEC_BARREL_BLAST:
+        case MAP_GALLEON_BARREL_BLAST:
+        case MAP_FACTORY_BARREL_BLAST:
+        case MAP_CAVES_BARREL_BLAST:
+        case MAP_CASTLE_BARREL_BLAST:
+        case MAP_FUNGI_BARREL_BLAST:
+            return TRUE;
+        default:
+            return FALSE;
+    }
+}
+
+/* Every Golden Banana on every co-op player's record. Summed over all records because which
+ * record a co-op collection lands on is not this code's concern: any increase is a win. */
+static u32 ss_bb_gb_total(void) {
+    u32 total = 0;
+    s32 r, k, l;
+    for (r = 0; (r < cc_number_of_players) && (r < 4); r++) {
+        for (k = 0; k < 6; k++) {
+            for (l = 0; l < 14; l++) {
+                total += D_global_asm_807FC950[r].character_progress[k].golden_bananas[l];
+            }
+        }
+    }
+    return total;
+}
+
+static u8 ss_bb_actor_loaded(Actor *a) {
+    u16 i;
+    for (i = 0; i < D_global_asm_807FBB34; i++) {
+        if (D_global_asm_807FB930[i].unk0 == a) {
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
+
+static Actor *ss_bb_nearest_barrel(f32 x, f32 y, f32 z) {
+    Actor *best = NULL;
+    f32 best_d = 0.0f;
+    u16 i;
+    for (i = 0; i < D_global_asm_807FBB34; i++) {
+        Actor *b = D_global_asm_807FB930[i].unk0;
+        f32 dx, dy, dz, d;
+        if ((b == NULL) || (b->unk58 != ACTOR_CANNON_BARREL)) {
+            continue;
+        }
+        dx = b->x_position - x;
+        dy = b->y_position - y;
+        dz = b->z_position - z;
+        d = (dx * dx) + (dy * dy) + (dz * dz);
+        if ((best == NULL) || (d < best_d)) {
+            best = b;
+            best_d = d;
+        }
+    }
+    return best;
+}
+
+/* A player who is on the spawn and must not be in a launch's way: waiting, or knocked out. */
+static u8 ss_bb_on_spawn(s32 i) {
+    return ss_out[i] || !(ss_bb_started & (1 << i));
+}
+
+/* Keep the window's players non-solid and pinned, or, once it has closed, give them their normal
+ * collision back. */
+static void ss_bb_apply_window(void) {
+    s32 i;
+    for (i = 0; (i < cc_number_of_players) && (i < 4); i++) {
+        Actor *pl = character_change_array[i].playerPointer;
+        if (!character_change_array[i].does_player_exist || (pl == NULL)) {
+            continue;
+        }
+        if (ss_bb_window && (i != ss_bb_launcher) && ss_bb_on_spawn(i)) {
+            if (!(ss_bb_pinned & (1 << i))) {
+                ss_bb_pinned |= (u8)(1 << i);
+                ss_bb_pin[i][0] = pl->x_position;
+                ss_bb_pin[i][1] = pl->y_position;
+                ss_bb_pin[i][2] = pl->z_position;
+            }
+            pl->noclip_byte = 1;
+            pl->x_position = ss_bb_pin[i][0];
+            pl->y_position = ss_bb_pin[i][1];
+            pl->z_position = ss_bb_pin[i][2];
+            pl->unkA0 = ss_bb_pin[i][1];
+            pl->y_velocity = 0.0f;
+            pl->unkB8 = 0.0f;
+        } else if (ss_bb_pinned & (1 << i)) {
+            ss_bb_pinned &= (u8)~(1 << i);
+            func_global_asm_806C8D20(pl);
+        }
+    }
+}
+
+static void ss_bb_launch_player(s32 i, Actor *pl) {
+    u8 *dst = (u8 *)pl->PaaD;
+    s32 k;
+    for (k = 0; k < 12; k++) {
+        dst[0x6C + k] = ss_bb_launch[k];
+    }
+    pl->x_position = ss_bb_spawn[0];
+    pl->y_position = ss_bb_spawn[1];
+    pl->z_position = ss_bb_spawn[2];
+    pl->unkA0 = ss_bb_spawn[1];
+    /* Normal collision, the game's own restore (806C8D20, code_CC800.c:435). The first version
+     * set 2, the value scripted actors go back to, and the Kong then flew through the barrel it
+     * was aimed at: its catch needs the player's collision bits (blast_lose_japes 2P, 2026-12-20:
+     * player 2 passed (1756,760,2012) with the barrel at (1746,750,2030) and fell). */
+    ss_bb_pinned &= (u8)~(1 << i);
+    func_global_asm_806C8D20(pl);
+    pl->PaaD->unk1F4 &= ~SS_PAUSE_FREEZE_BIT;
+    ss_bb_started |= (u8)(1 << i);
+    ss_bb_idle = 0;
+    ss_bb_window = 1;
+    ss_bb_launcher = (s8)i;
+    ss_bb_window_age = 0;
+    ss_bb_apply_window();       /* the others are non-solid before the launch's first frame */
+    /* The flight handler (806D91A4) drops a Kong whose unkFC is set straight into a fall
+     * (806CFF1C, cs 0x1E). unkFC is collision state from earlier frames, so a launch must not
+     * inherit it (Japes 3P, 2026-12-20: fc=1 on the launcher at the moment of launch). */
+    pl->unkFC = 0;
+    setAction(0x17, NULL, (u8)i);
+    recomp_printf("[SS] t=0 m=%d np=%d p=%d ev=blast what=launch\n",
+        (int)current_map, (int)cc_number_of_players, (int)i);
+}
+
+/* Once per frame, from ss_pause_update - before its cutscene early-out, because the intro launch
+ * happens inside the intro cutscene and the waiting players must already be out of its way. */
+static void ss_blast_frame(u8 new_map) {
+    Actor *p0;
+    s32 i;
+
+    if (new_map) {
+        ss_bb_have_launch = 0;
+        ss_bb_first = NULL;
+        ss_bb_started = 1;
+        ss_bb_idle = 0;
+        ss_bb_gb_entry = ss_bb_gb_total();
+        ss_bb_window = 1;       /* the intro launch, at a moment only its cutscene knows */
+        ss_bb_launcher = 0;
+        ss_bb_window_age = 0;
+        ss_bb_pinned = 0;
+        ss_bb_prelaunch = -1;
+        ss_bb_prelaunch_age = 0;
+        for (i = 0; i < 4; i++) {
+            ss_bb_cave_y[i] = 0.0f;
+            ss_bb_retries[i] = 0;
+        }
+    }
+    if (!ss_map_is_baboon_blast(current_map) || (cc_number_of_players < 2)) {
+        return;
+    }
+    p0 = character_change_array[0].playerPointer;
+    if (!character_change_array[0].does_player_exist || (p0 == NULL) || (p0->PaaD == NULL)) {
+        return;
+    }
+    if (!(D_global_asm_8076A0B1 & 1) && ss_others_in(-1)) {
+        ss_blast_rearm_falls(); /* Galleon and Castle switch their fall zone off when it fires */
+    }
+    if (!ss_bb_have_launch) {
+        if (p0->control_state != SS_BB_CS_FLYING) {
+            ss_bb_spawn[0] = p0->x_position;
+            ss_bb_spawn[1] = p0->y_position;
+            ss_bb_spawn[2] = p0->z_position;
+        } else {
+            u8 *src = (u8 *)p0->PaaD;
+            for (i = 0; i < 12; i++) {
+                ss_bb_launch[i] = src[0x6C + i];
+            }
+            ss_bb_have_launch = 1;
+            ss_bb_first = ss_bb_nearest_barrel(ss_bb_spawn[0], ss_bb_spawn[1], ss_bb_spawn[2]);
+            recomp_printf("[SS] t=0 m=%d np=%d p=0 ev=blast what=intro spawn=%d,%d,%d first=%d,%d,%d\n",
+                (int)current_map, (int)cc_number_of_players,
+                (int)ss_bb_spawn[0], (int)ss_bb_spawn[1], (int)ss_bb_spawn[2],
+                (ss_bb_first != NULL) ? (int)ss_bb_first->x_position : 0,
+                (ss_bb_first != NULL) ? (int)ss_bb_first->y_position : 0,
+                (ss_bb_first != NULL) ? (int)ss_bb_first->z_position : 0);
+        }
+    }
+    /* Waiting players are frozen (knocked-out ones are kept frozen by ss_respawn_track). */
+    for (i = 1; (i < cc_number_of_players) && (i < 4); i++) {
+        Actor *pl = character_change_array[i].playerPointer;
+        if (character_change_array[i].does_player_exist && (pl != NULL) && (pl->PaaD != NULL) &&
+            !(ss_bb_started & (1 << i))) {
+            pl->PaaD->unk1F4 |= SS_PAUSE_FREEZE_BIT;
+        }
+    }
+    /* A launch about to go: the window is already open, so the others have been non-solid for
+     * these frames before it does. Opening the window on the launch's own frame was too late:
+     * every such launch died on the spawn while another Kong stood there (cs 0x44 -> 0x1E;
+     * Castle and Caves 2P after a knock-out, Japes 3P beside a waiting Kong, 2026-12-20), while
+     * the intro's, with the others non-solid from the course's first frame, never did. */
+    if (ss_bb_prelaunch >= 0) {
+        s32 who = (s32)ss_bb_prelaunch;
+        Actor *pl = character_change_array[who].playerPointer;
+        ss_bb_apply_window();
+        if ((pl == NULL) || (pl->PaaD == NULL) || !character_change_array[who].does_player_exist) {
+            ss_bb_prelaunch = -1;
+            ss_bb_window = 0;
+            return;
+        }
+        if (++ss_bb_prelaunch_age >= SS_BB_PRELAUNCH) {
+            ss_bb_prelaunch = -1;
+            ss_bb_launch_player(who, pl);
+        }
+        return;
+    }
+    /* Close the launch window once the launch has left the spawn: SS_BB_CLEAR away, or no longer
+     * flying (caught, or it failed). The intro's window waits for the intro launch itself. */
+    if (ss_bb_window && ((ss_bb_launcher != 0) || ss_bb_have_launch)) {
+        Actor *ln = character_change_array[(s32)ss_bb_launcher].playerPointer;
+        if (ss_bb_launcher != 0) {
+            ss_bb_window_age++;
+        }
+        if ((ln == NULL) || (ss_bb_window_age > SS_BB_WINDOW_MAX)) {
+            ss_bb_window = 0;
+        } else if (ss_bb_window_age > 1) {
+            f32 dx = ln->x_position - ss_bb_spawn[0];
+            f32 dy = ln->y_position - ss_bb_spawn[1];
+            f32 dz = ln->z_position - ss_bb_spawn[2];
+            u8 near = (((dx * dx) + (dy * dy) + (dz * dz)) <= (SS_BB_CLEAR * SS_BB_CLEAR));
+            if ((ln->control_state != SS_BB_CS_FLYING) || !near) {
+                ss_bb_window = 0;
+                /* Not flying, not caught, still on the spawn: the launch died on its first frames
+                 * (cs 0x44 -> 0x1E, as the intro's did against a solid Kong). Wait again and be
+                 * launched again, rather than stand on the spawn for the rest of the course
+                 * (blast_lose_caves 2P, 2026-12-20: player 2 cs 0x1E -> 0x0C and never flew).
+                 * A safety net since the pre-launch window above: no relaunch in the sweep that
+                 * followed (seven courses 2P, Japes 3P/4P, Castle 4P). */
+                if ((ss_bb_launcher != 0) && near && (ln->control_state != SS_BB_CS_IN_BARREL) &&
+                    !ss_out[(s32)ss_bb_launcher] && (ss_bb_retries[(s32)ss_bb_launcher] < SS_BB_RETRIES)) {
+                    ss_bb_retries[(s32)ss_bb_launcher]++;
+                    ss_bb_started &= (u8)~(1 << ss_bb_launcher);
+                    ss_bb_idle = 0;
+                    recomp_printf("[SS] t=0 m=%d np=%d p=%d ev=blast what=relaunch cs=%d try=%d\n",
+                        (int)current_map, (int)cc_number_of_players, (int)ss_bb_launcher,
+                        (int)ln->control_state, (int)ss_bb_retries[(s32)ss_bb_launcher]);
+                }
+            }
+        }
+        if ((ss_bb_launcher == 0) && ss_bb_have_launch) {
+            ss_bb_window_age++; /* the intro: counted from its launch */
+        }
+    }
+    ss_bb_apply_window();
+    if (!ss_bb_have_launch || (ss_bb_first == NULL) || ss_bb_window) {
+        return;
+    }
+    if (!ss_bb_actor_loaded(ss_bb_first) || (ss_bb_first->unk58 != ACTOR_CANNON_BARREL)) {
+        ss_bb_first = NULL;
+        return;
+    }
+    {
+        u8 busy = (ss_bb_first->control_state != 0);
+        for (i = 0; (i < cc_number_of_players) && (i < 4) && !busy; i++) {
+            Actor *pl = character_change_array[i].playerPointer;
+            f32 dx, dy, dz;
+            if (!character_change_array[i].does_player_exist || (pl == NULL) || (pl->control_state != SS_BB_CS_FLYING)) {
+                continue;
+            }
+            dx = pl->x_position - ss_bb_first->x_position;
+            dy = pl->y_position - ss_bb_first->y_position;
+            dz = pl->z_position - ss_bb_first->z_position;
+            if (((dx * dx) + (dy * dy) + (dz * dz)) < (SS_BB_NEAR_FIRST * SS_BB_NEAR_FIRST)) {
+                busy = TRUE;
+            }
+        }
+        if (busy) {
+            ss_bb_idle = 0;
+            return;
+        }
+        if (ss_bb_idle < SS_BB_IDLE_FRAMES) {
+            ss_bb_idle++;
+            return;
+        }
+    }
+    for (i = 1; (i < cc_number_of_players) && (i < 4); i++) {
+        Actor *pl = character_change_array[i].playerPointer;
+        if (!character_change_array[i].does_player_exist || (pl == NULL) || (pl->PaaD == NULL) ||
+            ss_out[i] || (ss_bb_started & (1 << i))) {
+            continue;
+        }
+        /* Open the window now and launch SS_BB_PRELAUNCH frames later (above). */
+        ss_bb_prelaunch = (s8)i;
+        ss_bb_prelaunch_age = 0;
+        ss_bb_window = 1;
+        ss_bb_launcher = (s8)i;
+        ss_bb_window_age = 0;
+        ss_bb_apply_window();
+        return;
+    }
+}
+
+/* Player i has fallen. TRUE: knocked out, the course goes on. FALSE: run the course's exit - a
+ * Golden Banana has been collected here (a win), or nobody else is still in. */
+static s32 ss_bb_fall_one(Actor *pl, s32 i) {
+    u32 gb;
+    if (ss_out[i]) {
+        return TRUE; /* a second report of a fall already handled */
+    }
+    gb = ss_bb_gb_total();
+    if (gb > ss_bb_gb_entry) {
+        recomp_printf("[SS] t=0 m=%d np=%d p=%d ev=blast what=exit why=won gb=%d entry=%d\n",
+            (int)current_map, (int)cc_number_of_players, (int)i, (int)gb, (int)ss_bb_gb_entry);
+        return FALSE;
+    }
+    if (!ss_others_in(i)) {
+        recomp_printf("[SS] t=0 m=%d np=%d p=%d ev=blast what=exit why=last\n",
+            (int)current_map, (int)cc_number_of_players, (int)i);
+        return FALSE;
+    }
+    ss_knock_out(pl, i, "fell");
+    if (ss_bb_window) {
+        /* Back on the spawn while a launch is leaving it: out of its way from this frame. */
+        pl->noclip_byte = 1;
+    }
+    ss_bb_last_knock = object_timer;
+    return TRUE;
+}
+
+/* From the loading-zone controller's message 4 (patches_lightning.c), with the players inside the
+ * zone that sent it. TRUE: handled here - every faller was knocked out and the course goes on.
+ * FALSE: run the vanilla exit (not a course, not co-op, a win, or the last player still in fell).
+ * The fallers are the players inside the zone who are in play: launched, not out, not sitting in
+ * a barrel, and not a launch still leaving the spawn. The zone itself says who fell. The first
+ * version also required "50 below the spawn", and on Castle that refused the real faller - the
+ * zone (y 124, unbounded radius) fired with player 1 at y ~175 against a spawn at 215, so the
+ * mask came back empty and everybody was sent out (blast_lose_castle 2P, 2026-12-20,
+ * ev=blast what=exit why=nofaller mask=0). Only when nobody in play is inside (the message came
+ * a frame late and the faller has dropped through the zone) does the old rule pick one: the lowest
+ * Kong in flight more than 50 below the spawn. */
+s32 ss_blast_fall(u8 mask) {
+    s32 i;
+    s32 handled = FALSE;
+    u8 cand = 0;
+    s32 low = -1;
+
+    if (!ss_adventure_splitscreen() || !ss_map_is_baboon_blast(current_map) || (cc_number_of_players < 2)) {
+        return FALSE;
+    }
+    if (D_global_asm_8076A0B1 & 1) {
+        return FALSE; /* the exit is already under way */
+    }
+    for (i = 0; (i < cc_number_of_players) && (i < 4); i++) {
+        Actor *pl = character_change_array[i].playerPointer;
+        if (!character_change_array[i].does_player_exist || (pl == NULL) || ss_out[i] ||
+            !(ss_bb_started & (1 << i)) || (pl->control_state == SS_BB_CS_IN_BARREL) ||
+            (ss_bb_window && (i == ss_bb_launcher))) {
+            continue;
+        }
+        cand |= (u8)(1 << i);
+        if ((pl->control_state == SS_BB_CS_FLYING) && (pl->y_position < (ss_bb_spawn[1] - 50.0f)) &&
+            ((low < 0) || (pl->y_position < character_change_array[low].playerPointer->y_position))) {
+            low = i;
+        }
+    }
+    mask &= cand;
+    if ((mask == 0) && (low >= 0)) {
+        mask = (u8)(1 << low);
+    }
+    for (i = 0; (i < cc_number_of_players) && (i < 4); i++) {
+        if (!(mask & (1 << i))) {
+            continue;
+        }
+        if (!ss_bb_fall_one(character_change_array[i].playerPointer, i)) {
+            return FALSE;
+        }
+        handled = TRUE;
+    }
+    if (!handled && ((u32)(object_timer - ss_bb_last_knock) <= 3)) {
+        /* No faller, a frame or two after a knock-out moved the faller back to the spawn:
+         * the same fall's message arriving late (the duplicate case ss_void_respawn guards
+         * against too). Not an exit. */
+        handled = TRUE;
+    }
+    if (!handled) {
+        recomp_printf("[SS] t=0 m=%d np=%d p=* ev=blast what=exit why=nofaller mask=%d\n",
+            (int)current_map, (int)cc_number_of_players, (int)mask);
+    }
+    return handled;
+}
+
+/* Crystal Caves' course has no fall zone: the prop script below watches gPlayerPointer - player 1
+ * - alone, and sends everyone out when THEY fall. In co-op on the course every player in play is
+ * watched the same way, each with their own last barrel height, and a fall goes through
+ * ss_bb_fall_one. TRUE: handled (the vanilla test is skipped). */
+typedef struct {
+    f32 unk0;
+    f32 unk4;
+} Struct80645700_sp20;
+
+extern void func_global_asm_805FF9AC(Maps, s32, s32, s16);
+
+static s32 ss_blast_caves_watch(Struct80645700_sp20 *var_v1) {
+    s32 i;
+    if (!ss_adventure_splitscreen() || !ss_map_is_baboon_blast(current_map) || (cc_number_of_players < 2)) {
+        return FALSE;
+    }
+    for (i = 0; (i < cc_number_of_players) && (i < 4); i++) {
+        Actor *pl = character_change_array[i].playerPointer;
+        if (!character_change_array[i].does_player_exist || (pl == NULL) || ss_out[i] ||
+            !(ss_bb_started & (1 << i))) {
+            continue;
+        }
+        if (pl->control_state == 0x42) {
+            ss_bb_cave_y[i] = pl->y_position;
+        }
+        if (((ss_bb_cave_y[i] - pl->y_position) > 200.0) || (pl->y_position < 10.0f)) {
+            if (var_v1->unk4 == 0.0) {
+                if (!ss_bb_fall_one(pl, i)) {
+                    func_global_asm_805FF9AC(0x48, 0x1C, 0, 0);
+                    var_v1->unk4 = 1.0f;
+                    return TRUE;
+                }
+                ss_bb_cave_y[i] = 0.0f;
+            }
+        }
+    }
+    return TRUE;
+}
+
+typedef struct {
+    f32 unk0;
+    f32 unk4;
+    f32 unk8;
+} SsCavesSpritePos; /* Struct807F5FD4_unk0 (structs.h:117), the f32 view */
+typedef struct {
+    SsCavesSpritePos *unk0[2];
+    s32 unk8;
+} Struct807F5FD4;
+extern Struct807F5FD4 *D_global_asm_807F5FD4;
+extern SpriteData D_global_asm_80720BC4;
+extern void func_global_asm_807149B8(u8 arg0);
+extern void func_global_asm_807149A8(s16 arg0);
+extern void func_global_asm_8071E3EC(Struct80717D84 *arg0, s8 *arg1);
+extern void *_malloc(s32);
+#define malloc _malloc  /* the game's allocator is _malloc in this build's symbols */
+
+/* @recomp: Splitscreen - co-op Baboon Blast on Crystal Caves (2026-12-20): see
+ * ss_blast_caves_watch above. Body verbatim from propScripts.c:735-765 (matched, 0x1C8 bytes). */
+RECOMP_PATCH void func_global_asm_80645700(Struct80645700_sp20 **arg0, s32 arg1, s16 arg2, s16 arg3) {
+    u32 sp24;
+    Struct80645700_sp20 *var_v1;
+    Struct807F5FD4 *temp;
+
+    if (*arg0 == NULL) {
+        if (arg3) {
+            var_v1 = malloc(8);
+            *arg0 = var_v1;
+            var_v1->unk0 = 0.0f;
+            var_v1->unk4 = 0.0f;
+        }
+    }
+    var_v1 = *arg0;
+    sp24 = (func_global_asm_806119A0() / 10000U) % arg2;
+    func_global_asm_807149B8(1);
+    func_global_asm_80714998(3);
+    func_global_asm_80714950(3);
+    func_global_asm_8071498C(func_global_asm_8071E3EC);
+    func_global_asm_807149A8(0x7D0);
+    drawSpriteAtPosition(&D_global_asm_80720BC4, 2.5f, D_global_asm_807F5FD4->unk0[0][sp24].unk0, D_global_asm_807F5FD4->unk0[0][sp24].unk4, D_global_asm_807F5FD4->unk0[0][sp24].unk8);
+    if (arg3) {
+        /* SS-INSTR BEGIN */
+        if (ss_blast_caves_watch(var_v1)) {
+            return;
+        }
+        /* SS-INSTR END */
+        if (gPlayerPointer->control_state == 0x42) {
+            var_v1->unk0 = gPlayerPointer->y_position;
+        }
+        if (((var_v1->unk0 - gPlayerPointer->y_position) > 200.0) || gPlayerPointer->y_position < 10.0f) {
+            if (var_v1->unk4 == 0.0) {
+                func_global_asm_805FF9AC(0x48, 0x1C, 0, 0);
+                var_v1->unk4 = 1.0f;
+            }
+        }
+    }
+}
+#undef malloc
 
 /* The free-roam bonus games that run with every player at once (the mod's whitelist,
  * splitscreen_main.c "Free-roam bonus minigames"). Listed by map because their map property word
