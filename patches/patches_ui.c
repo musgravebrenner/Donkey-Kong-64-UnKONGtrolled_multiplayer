@@ -3142,6 +3142,8 @@ extern u8 D_global_asm_80750AB4;
 extern Mtx D_global_asm_807FDAC0;
 extern u8 D_global_asm_807501E0;
 extern Actor *D_global_asm_807F5D0C;
+extern u16 D_global_asm_807F5CF4;    /* running cutscene's flags (playCutscene arg2), 0 when none */
+extern s16 D_global_asm_807476F4;    /* running cutscene's index (after jumps) */
 extern Actor *ss_cs_cam;  /* patches_interpolation.c - Tag Barrel cutscene scope */
 extern Actor *ss_cs_ctrl;
 extern int gameIsInAdventureMode(void);
@@ -3637,10 +3639,45 @@ static void ss_pause_close_all(const char *why) {
     }
 }
 
+/* Is an actor of this type loaded (any state)? Scans the loaded-actor list D_global_asm_807FB930
+ * (GlobalASMStruct53, variables.h; count D_global_asm_807FBB34). */
+typedef struct { Actor *unk0; s32 unk4; } SsActorSlot; /* GlobalASMStruct53 (variables.h) */
+extern SsActorSlot D_global_asm_807FB930[];
+extern u16 D_global_asm_807FBB34;
+
+static Actor *ss_find_actor_of_type(s32 type) {
+    u16 i;
+    for (i = 0; i < D_global_asm_807FBB34; i++) {
+        Actor *a = D_global_asm_807FB930[i].unk0;
+        if ((a != NULL) && (a->unk58 == type)) {
+            return a;
+        }
+    }
+    return NULL;
+}
+
+/* The "Try Again?" prompt a lost bonus game ends in (2026-12-19). Losing puts player 1 in control
+ * state 0x73 (setAction 0x43 -> func_global_asm_806EFDFC), whose handler 806D1F28 spawns
+ * ACTOR_TRY_AGAIN_DIALOG through func_global_asm_806ACC00 90 frames later (unk23C = 0x5A); the
+ * dialog then waits for A (reload the game) or B (back to the level) - code_ACDC0.c:738-785. In
+ * co-op it comes up only once every player is out, so every tile is black: and the black is
+ * painted by ss_adventure_hud AFTER the text-overlay layers the dialog draws on (5), so it was
+ * hidden under it, and it read player 1's pad alone (D_global_asm_807ECD58; the us.toml hook at
+ * 0x806ACDCC now ORs in everyone's). Measured: autotest bonus_lose, 4P, sat on Mad Maze Maul for
+ * 1800 ticks with player 1 in 0x73 and nothing on screen to answer. While it is up the view goes
+ * full-screen (ss_fs_update, which also skips the HUD and its black) and personal pause menus
+ * close, so a B meant for a menu cannot answer the prompt. */
+static u8 ss_try_again_up(void) {
+    return ss_adventure_splitscreen() && (ss_find_actor_of_type(ACTOR_TRY_AGAIN_DIALOG) != NULL);
+}
+
 static void ss_respawn_track(u8 new_map); /* co-op respawn points, defined below */
 
 /* Once per frame, from the game update. */
 static void ss_relay_frame(u8 new_map); /* minigame relay bookkeeping, further down */
+
+/* Set while a map load is pending (D_global_asm_8076A0B1 bit 1, see ss_pause_update). */
+static u8 ss_pause_load_seen;
 
 void ss_pause_update(void) {
     s32 i;
@@ -3649,8 +3686,23 @@ void ss_pause_update(void) {
     s8 dir, hdir;
 
     u8 new_map = FALSE;
+    u8 reloaded = FALSE;
 
-    if (current_map != ss_pause_map) {
+    /* A reload of the SAME map is a new map too (2026-12-19). current_map alone misses it, so
+     * knock-outs (ss_out) survived "Try Again" - every player back on the fresh map frozen and
+     * black. Bit 1 of D_global_asm_8076A0B1 is the pending map load: set by the request
+     * (func_global_asm_805FF378, code_3C10.c:368) and cleared at the very end of the load itself
+     * (D_global_asm_8076A0B1 ^= 1, code_450.c:1132), so its falling edge is the first update of
+     * the freshly loaded map, whichever map that is. ss_fs_update latches it as well, for
+     * requests made while the game is frozen and this update does not run. */
+    if (D_global_asm_8076A0B1 & 1) {
+        ss_pause_load_seen = 1;
+    } else if (ss_pause_load_seen) {
+        ss_pause_load_seen = 0;
+        reloaded = TRUE;
+    }
+
+    if ((current_map != ss_pause_map) || reloaded) {
         /* A new map rebuilt every player Actor: nothing of ours is left frozen. */
         for (i = 0; i < 4; i++) {
             ss_pause[i].open = 0;
@@ -3664,8 +3716,8 @@ void ss_pause_update(void) {
     if (ss_adventure_splitscreen()) {
         ss_respawn_track(new_map);
     }
-    if (!ss_adventure_splitscreen() || (is_cutscene_active == 1)) {
-        ss_pause_close_all(ss_adventure_splitscreen() ? "cutscene" : "mode");
+    if (!ss_adventure_splitscreen() || (is_cutscene_active == 1) || ss_try_again_up()) {
+        ss_pause_close_all(!ss_adventure_splitscreen() ? "mode" : (is_cutscene_active == 1) ? "cutscene" : "tryagain");
         return;
     }
     for (i = 0; i < cc_number_of_players && i < 4; i++) {
@@ -4217,6 +4269,67 @@ static void ss_knock_out(Actor *pl, s32 idx, const char *why) {
     }
 }
 
+/* The free-roam bonus games that run with every player at once (the mod's whitelist,
+ * splitscreen_main.c "Free-roam bonus minigames"). Listed by map because their map property word
+ * does NOT carry the minigame bit 0x400 that the knock-out was first gated on: read from the ROM
+ * (D_global_asm_8074482C[map].unk0, 2026-12-19), Mad Maze Maul / Stealthy Snoop / Stash Snatch are
+ * 0x404884-0x404A86 and Splish-Splash Salvage / Speedy Swing Sortie 0x4802; only the ten battle
+ * arenas have 0x400 (Beaver Brawl 0x1120602). Until then ss_minigame_coop_tick - written for
+ * exactly these games, and reached only from their controller - returned at its gate every frame,
+ * so player 1's fall or capture still failed the game for everyone and nobody else's counted. */
+static u8 ss_map_is_simultaneous_bonus(Maps map) {
+    switch (map) {
+        case MAP_MAD_MAZE_MAUL_EASY:
+        case MAP_MAD_MAZE_MAUL_NORMAL:
+        case MAP_MAD_MAZE_MAUL_HARD:
+        case MAP_MAD_MAZE_MAUL_INSANE:
+        case MAP_STEALTHY_SNOOP_VERY_EASY:
+        case MAP_STEALTHY_SNOOP_EASY:
+        case MAP_STEALTHY_SNOOP_NORMAL:
+        case MAP_STEALTHY_SNOOP_NORMAL_NO_LOGO:
+        case MAP_STEALTHY_SNOOP_HARD:
+        case MAP_STASH_SNATCH_EASY:
+        case MAP_STASH_SNATCH_NORMAL:
+        case MAP_STASH_SNATCH_HARD:
+        case MAP_STASH_SNATCH_INSANE:
+        case MAP_SPLISH_SPLASH_SALVAGE_EASY:
+        case MAP_SPLISH_SPLASH_SALVAGE_NORMAL:
+        case MAP_SPLISH_SPLASH_SALVAGE_HARD:
+        case MAP_SPEEDY_SWING_SORTIE_EASY:
+        case MAP_SPEEDY_SWING_SORTIE_NORMAL:
+        case MAP_SPEEDY_SWING_SORTIE_HARD:
+            return TRUE;
+        default:
+            return FALSE;
+    }
+}
+
+/* A death (the end of the death sequence, patched 80712830 - not a fall out of the map, which
+ * reaches ss_coop_death through 80026D40) in a free-roam bonus game. A safety net only: every one
+ * of these maps also carries 0x800, which makes func_global_asm_806C9974 ignore health changes
+ * (code_CC800.c:711), so damage cannot kill there - measured 2026-12-19, an instant-kill hit on
+ * Mad Maze Maul left health at 4. Those games are lost by falling, being caught or the timer,
+ * which is ss_minigame_coop_tick's job. 1: knocked out, the others
+ * play on. 2: the last player still in died - the caller runs single player's own death exit,
+ * func_global_asm_805FF1B0, which for a bonus map resolves the level through the barrel's return
+ * record (getLevelIndex, code_3C10.c:254) and restarts it, exactly as a lone player's death there
+ * does. 0: not this case. */
+static s32 ss_coop_bonus_death(Actor *pl, s32 idx) {
+    if (!ss_adventure_splitscreen() || !ss_map_is_simultaneous_bonus(current_map) || (idx < 0) || (idx >= 4)) {
+        return 0;
+    }
+    if (ss_others_in(idx)) {
+        ss_knock_out(pl, idx, "death");
+        return 1;
+    }
+    if (D_global_asm_8076A0B1 & 1) {
+        return 1; /* exit already asked for: asking again every frame stalls it (see 80712830) */
+    }
+    recomp_printf("[SS] t=0 m=%d np=%d p=%d ev=knockout why=death last=1\n",
+        (int)current_map, (int)cc_number_of_players, (int)idx);
+    return 2;
+}
+
 /* Every Adventure-splitscreen death ends here (patched 80712830 and 80026D40). */
 static void ss_coop_death(Actor *pl, s32 idx) {
     if ((D_global_asm_807FBB64 & 0x400) && (idx >= 0) && (idx < 4)) {
@@ -4226,6 +4339,13 @@ static void ss_coop_death(Actor *pl, s32 idx) {
         } else {
             Maps map;
             s32 exit;
+            /* Once is enough. A fall off an arena reaches here through the out-of-bounds path
+             * (code_CEAE0.c:590-603 -> 80026D40) on EVERY frame until the map changes: measured
+             * 2026-12-19 (autotest arena_lose, 4P), 252 exit requests from player 4 in Beaver
+             * Brawl before the load, each re-running 805FF378 and its transition bookkeeping. */
+            if (D_global_asm_8076A0B1 & 1) {
+                return;
+            }
             recomp_printf("[SS] t=0 m=%d np=%d p=%d ev=knockout last=1\n",
                 (int)current_map, (int)cc_number_of_players, (int)idx);
             pl->control_state_progress++;
@@ -4300,7 +4420,9 @@ static s32 ss_coop_boss_knockout(Actor *pl, s32 idx) {
 void ss_minigame_coop_tick(s32 type) {
     s32 i;
 
-    if (!ss_adventure_splitscreen() || !(D_global_asm_807FBB64 & 0x400)) {
+    /* Gated on the map list, not D_global_asm_807FBB64 & 0x400: these maps never carry that bit
+     * (ss_map_is_simultaneous_bonus), so the 0x400 gate made this whole function dead code. */
+    if (!ss_adventure_splitscreen() || !ss_map_is_simultaneous_bonus(current_map)) {
         return;
     }
     for (i = 0; (i < cc_number_of_players) && (i < 4); i++) {
@@ -4611,6 +4733,19 @@ RECOMP_PATCH void func_global_asm_80712830(Actor *arg0, s32 exit) {
         if (ss_coop_boss_knockout(arg0, exit)) {
             return;
         }
+        /* The last one out asks for the exit ONCE (2026-12-19). In multiplayer the death state's
+         * handler, func_global_asm_806D7A28, calls this function on every frame once its
+         * progress passes 3 (code_D78D0.c:1738-1742, `cc_number_of_players >= 2`) - harmless in
+         * Kong Battle, whose deaths take the 80026D40 respawn below, but on a boss map each call
+         * re-ran 805FF378, and that resets the pre-load countdown D_global_asm_8076A0B2 to 3
+         * (code_3C10.c:367-375) which the main loop lowers by one a frame and loads at 0
+         * (code_450.c:335, 379-381): the exit never started. It sat until the u8 progress, bumped
+         * here each time, wrapped through 255 and restarted the death (measured, autotest
+         * boss_win 4P: exit to Troff 'n' Scoff pending for 250+ ticks, then a crash in a
+         * knocked-out player's floor collision, func_global_asm_806686F4). */
+        if (ss_adventure_splitscreen() && (D_global_asm_8076A0B1 & 1)) {
+            return;
+        }
         /* SS-INSTR END */
         arg0->control_state_progress++;
         if (D_global_asm_807FBB68 & 2) {
@@ -4647,6 +4782,19 @@ RECOMP_PATCH void func_global_asm_80712830(Actor *arg0, s32 exit) {
         func_global_asm_805FF378(sp20, sp1C);
         return;
     }
+    /* SS-INSTR BEGIN */
+    /* @recomp: Splitscreen - a death in a free-roam bonus game knocks that player out; the last
+     * one out takes single player's death exit (2026-12-19, see ss_coop_bonus_death). */
+    switch (ss_coop_bonus_death(arg0, exit)) {
+        case 1:
+            return;
+        case 2:
+            func_global_asm_805FF1B0(exit);
+            return;
+        default:
+            break;
+    }
+    /* SS-INSTR END */
     if (cc_number_of_players >= 2) {
         func_multiplayer_80026D40(arg0, exit);
     } else {
@@ -4968,6 +5116,7 @@ Gfx *ss_adventure_hud(Gfx *dl) {
  * (which rebuilds the array from func_global_asm_806C7C94) is never overwritten. */
 static u8 ss_fs_active = 0;
 static u8 ss_fs_latched = 0;
+static u8 ss_fs_bubble_this_frame = 0;  /* set by ss_fs_sample at the top of each draw */
 static CharacterChange *ss_fs_cc = NULL;
 static Maps ss_fs_map;
 static s16 ss_fs_saved270[4];
@@ -5041,8 +5190,9 @@ static void ss_fs_apply(void) {
     cc[0].unk27A = y1 - y0;
     cc[0].unk280 = (f32)cc[0].unk278 / (f32)cc[0].unk27A;
     ss_fs_active = 1;
-    recomp_printf("[SS] t=0 m=%d np=%d p=* ev=dialogfs on=1 cs=%d r0=%d,%d,%d,%d saved=%d,%d,%d,%d\n",
+    recomp_printf("[SS] t=0 m=%d np=%d p=* ev=dialogfs on=1 cs=%d idx=%d csf=%d bubble=%d r0=%d,%d,%d,%d saved=%d,%d,%d,%d\n",
         (int)current_map, (int)cc_number_of_players, (int)is_cutscene_active,
+        (int)D_global_asm_807476F4, (int)D_global_asm_807F5CF4, (int)ss_fs_bubble_this_frame,
         (int)x0, (int)y0, (int)x1, (int)y1,
         (int)ss_fs_saved270[0], (int)ss_fs_saved270[1], (int)ss_fs_saved270[2], (int)ss_fs_saved270[3]);
 }
@@ -5091,27 +5241,96 @@ static void ss_cam_probe(void) {
     }
 }
 
-/* Called at the top of the draw, while the overlay queue still holds this frame's entries. */
-static u8 ss_fs_bubble_this_frame = 0;
-
-static void ss_fs_sample(void) {
-    ss_fs_bubble_this_frame = ss_fs_bubble_queued();
+/* Is a text bubble actor alive (ACTOR_TEXT_BUBBLE, not yet in its delete state 5)?
+ *
+ * Added 2026-12-19: autotest cs_text_any_player (4P) showed a bubble loaded in free gameplay
+ * (loadText outside any cutscene, as the game does for Squawks' hints and the Fungi bean line)
+ * NEVER went full-screen - four times out of four - while the queue test above is the only thing
+ * that can switch it on outside a cutscene. The bubble queues its draw unconditionally while open
+ * (code_A8400.c:440-443), so either its entry did not make it into the 8-entry queue
+ * (addActorToTextOverlayRenderArray drops anything past 8, code_8F4B0.c:854) or the sample missed
+ * it; ss_fs_sample logs which (ev=dialogfs_miss). The actor test does not depend on the queue. */
+/* SsActorSlot / D_global_asm_807FB930 are declared with ss_find_actor_of_type, above. */
+static u8 ss_fs_bubble_actor(void) {
+    u16 i;
+    for (i = 0; i < D_global_asm_807FBB34; i++) {
+        Actor *a = D_global_asm_807FB930[i].unk0;
+        if ((a != NULL) && (a->unk58 == ACTOR_TEXT_BUBBLE) && (a->control_state != 5)) {
+            return TRUE;
+        }
+    }
+    return FALSE;
 }
 
-/* Called at the end of the draw: decides the layout the NEXT frame is computed and drawn with. */
+/* Called at the top of the draw, while the overlay queue still holds this frame's entries. */
+
+static void ss_fs_sample(void) {
+    static u8 ss_fs_miss_logged = 0;
+    u8 queued = ss_fs_bubble_queued();
+    u8 alive = ss_fs_bubble_actor();
+
+    ss_fs_bubble_this_frame = queued || alive;
+    /* Measurement: a live bubble that is not in the draw queue. Once per bubble. */
+    if (alive && !queued && ss_adventure_splitscreen()) {
+        if (!ss_fs_miss_logged) {
+            u8 k;
+            ss_fs_miss_logged = 1;
+            recomp_printf("[SS] t=0 m=%d np=%d p=* ev=dialogfs_miss queue=%d cs=%d fns=",
+                (int)current_map, (int)cc_number_of_players, (int)D_global_asm_807501E0, (int)is_cutscene_active);
+            for (k = 0; (k < D_global_asm_807501E0) && (k < 8); k++) {
+                recomp_printf("%08X/%d,", (u32)D_global_asm_807FC630[k].fn, (int)D_global_asm_807FC630[k].layer);
+            }
+            recomp_printf("\n");
+        }
+    } else if (!alive) {
+        ss_fs_miss_logged = 0;
+    }
+}
+
+/* Called at the end of the draw: decides the layout the NEXT frame is computed and drawn with.
+ *
+ * Every story cutscene goes full-screen, not only those with a text bubble (user, 2026-12-19:
+ * "all the cutscenes ... should be fullscreen"). cs_global is "a camera-bank cutscene is running
+ * that every viewport plays": is_cutscene_active == 1 is set only by playCutscene (the zipper is
+ * 6, arcade/Jetpac 3/4, and the per-player camera focus shots 8061C518/8061C600 leave it at 0 -
+ * those stay split, the other players keep playing through them, see ss_cs_input_flags in
+ * recomp_api.cpp). Every ACTOR_CAMERA ticks the same bank while it is 1, so each tile already
+ * shows the same shot, and every pad is frozen (why=2 there) - full-screen hides nothing anyone
+ * could act on. D_global_asm_807F5CF4 is the running cutscene's flag word (zeroed by the end,
+ * 8061D4E4); bit 8 is "no letterbox, no freeze", passed only by the Tag Barrel (0xC,
+ * code_80150.c:1249), which ss_cs_cam already scopes to the occupant: barrel_scoped covers that
+ * case, and !(F4 & 8) keeps any other no-freeze cutscene split, where players may still be
+ * moving. Short global-bank beats (flags 5: the GB/key dance 806EFC38, first-barrel texts) go
+ * full-screen too; they freeze everyone like any other.
+ * Bit 8 rather than D_global_asm_8076A0B1 & 0x10: that bit is shared with focus shots and
+ * autowalk. The bubble test remains for bubbles outside any cutscene (Squawks' free hints,
+ * loadText from gameplay code); the latch keeps it full-screen between lines. */
 static void ss_fs_update(void) {
     u8 eligible;
     u8 barrel_scoped;
+    u8 cs_global;
     u8 want;
 
+    /* The pending map load is latched here too, not only in ss_pause_update: that runs from the
+     * game update (8068A508), which is skipped while the game is frozen (805FC668 != 0,
+     * code_450.c:415-424) - and the "Try Again?" dialog freezes the game and asks for its reload
+     * from inside the freeze. Measured, autotest bonus_retry 4P (2026-12-19): with the latch in
+     * the update alone, the reload went unseen and three players came back still knocked out.
+     * The draw runs on frozen frames (that is how the dialog shows). */
+    if (D_global_asm_8076A0B1 & 1) {
+        ss_pause_load_seen = 1;
+    }
     barrel_scoped = (ss_cs_cam != NULL) && (D_global_asm_807F5D0C == ss_cs_ctrl) && (is_cutscene_active == 1);
     eligible = ss_adventure_splitscreen() && !barrel_scoped;
+    cs_global = (is_cutscene_active == 1) && !(D_global_asm_807F5CF4 & 8);
     if (is_cutscene_active != 1) {
         ss_fs_latched = 0;
     } else if (ss_fs_bubble_this_frame) {
         ss_fs_latched = 1;
     }
-    want = eligible && (ss_fs_bubble_this_frame || ss_fs_latched);
+    /* The "Try Again?" prompt after a lost bonus game is full-screen as well - see
+     * ss_try_again_up: under the split it sat beneath every knocked-out tile's black. */
+    want = eligible && (cs_global || ss_fs_bubble_this_frame || ss_fs_latched || ss_try_again_up());
 
     if (ss_fs_active && ((character_change_array != ss_fs_cc) || (current_map != ss_fs_map))) {
         /* The array was rebuilt under us (map change): nothing of ours left to undo. */
@@ -5121,6 +5340,31 @@ static void ss_fs_update(void) {
         ss_fs_apply();
     } else if (!want && ss_fs_active) {
         ss_fs_restore();
+    }
+}
+
+/* Autotest read-out (2026-12-19). State these patches keep to themselves, for the scenarios in
+ * mods/dk64_splitscreen_main_game/src/ss_autotest.c (exported the way recomp_printf is, and
+ * imported there with RECOMP_IMPORT("*", ...)). Read-only; nothing in the game calls it.
+ *   0  1 while the full-screen single view is applied (ss_fs_active)
+ *   1  bit per player knocked out of the current minigame / boss fight (ss_out)
+ *   2  1 while a relay (one-player minigame replayed per player) is running */
+s32 recomp_ss_autotest_state(s32 what) RECOMP_EXPORT {
+    s32 i, mask = 0;
+    switch (what) {
+        case 0:
+            return ss_fs_active;
+        case 1:
+            for (i = 0; i < 4; i++) {
+                if (ss_out[i]) {
+                    mask |= 1 << i;
+                }
+            }
+            return mask;
+        case 2:
+            return ss_relay_on;
+        default:
+            return -1;
     }
 }
 

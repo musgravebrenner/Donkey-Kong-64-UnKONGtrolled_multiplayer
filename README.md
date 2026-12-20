@@ -708,9 +708,12 @@ symptoms were all the same bug.
   and collectable accounting are per-player rather than shared. Since fixed: the HUD counters and
   pickups are repointed at record 0, and records 1-3 are a per-frame copy of it (ARCHITECTURE.md
   §6, "Per-player progress records"). Awaiting play-test.
-* **Cutscene clock speed.** With one `ACTOR_CAMERA` per player the cutscene clock may be advanced
-  once per camera, i.e. N times per frame. Reported as high-confidence, but its verifier did not
-  run, so it is unconfirmed; worth checking if cutscenes look fast or truncated.
+* **Cutscene clock speed — confirmed and FIXED (2026-12-19).** With one `ACTOR_CAMERA` per player
+  the cutscene clock advanced once per camera, so N times per frame. Measured by the `cs_sweep`
+  autotest on every DK Isles cutscene that can play out of context: 1P ran at 99% of each
+  cutscene's expected length, 4P at 24%. Now only the first camera to tick each frame advances the
+  clock (`ss_cs_clock_owner`, `patches/patches_interpolation.c`), and 4P measures 99% too. Every
+  story cutscene is also full-screen now, not only those with a text bubble.
 
 **Shared level transitions — implemented.** The intended behaviour: only one area
 is loaded at a time; any *one* Kong entering a **main level** entrance loads **all** players into

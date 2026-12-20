@@ -809,6 +809,11 @@ static void ss_record_inputs(uint8_t* rdram) {
     }
 }
 
+static uint32_t ss_pad_active_now(uint8_t* rdram);
+/* Players who were in play (not paused, not knocked out) when this frame's input was polled.
+ * See ss_pad_active_mask. */
+static uint32_t s_ss_pad_active_at_poll = 0;
+
 extern "C" void ss_pad_snapshot(uint8_t* rdram) {
     /* Runs once per frame at the poll's exit, before any actor ticks: also the safety net for
      * the player-1 swap stack (see ss_as_player1_unwind_leaks below). */
@@ -818,6 +823,7 @@ extern "C" void ss_pad_snapshot(uint8_t* rdram) {
         s_ss_pad_newly[i] = (uint16_t)(cur & (uint16_t)~s_ss_pad_held[i]);
         s_ss_pad_held[i] = cur;
     }
+    s_ss_pad_active_at_poll = ss_pad_active_now(rdram);
     ss_record_inputs(rdram);
 }
 /* Which of players 2..n may act on a shared prompt such as a text bubble: in play, not
@@ -827,7 +833,7 @@ extern "C" void ss_pad_snapshot(uint8_t* rdram) {
  * player, skipped player 1's bubble (review finding, 2026-11-25). Bit i = player i. Player 1 is
  * left out: the vanilla code being hooked already reads player 1 through
  * D_global_asm_807ECD58 / newly_pressed_input_copy. */
-static uint32_t ss_pad_active_mask(uint8_t* rdram) {
+static uint32_t ss_pad_active_now(uint8_t* rdram) {
     int32_t n = MEM_BU(0x0, (int32_t)0x807FC928);           /* cc_number_of_players */
     gpr arr = (gpr)(int32_t)MEM_W(0x0, (int32_t)0x807FC924); /* character_change_array */
     uint32_t mask = 0;
@@ -851,6 +857,16 @@ static uint32_t ss_pad_active_mask(uint8_t* rdram) {
         mask |= 1u << i;
     }
     return mask;
+}
+/* In play now AND when this frame's input was polled (2026-12-19). A paused player's B closes
+ * their pause menu in ss_pause_update; the measurement below shows the bubble then saw that B
+ * with the freeze bit already gone (which of the two ticks first was not pinned down - this holds
+ * either way), and the same B press - meant for the menu - closed player 1's
+ * text bubble (autotest cs_text_any_player, 4P: paused_player_cannot_close failed, bubble gone 4
+ * ticks after the press, right after "ev=pause on=0 why=resume"). A press belongs to whatever
+ * the player was doing when it was polled, so the mask at the poll counts as well. */
+static uint32_t ss_pad_active_mask(uint8_t* rdram) {
+    return ss_pad_active_now(rdram) & s_ss_pad_active_at_poll;
 }
 /* OR of the newly pressed / held buttons of the players in ss_pad_active_mask. */
 extern "C" uint32_t ss_pad_or_newly(uint8_t* rdram) {
@@ -887,6 +903,28 @@ extern "C" uint32_t ss_pad_newly_of(uint8_t* rdram, int32_t p) {
         return 0;
     }
     return s_ss_pad_newly[p];
+}
+/* OR of the newly pressed buttons of players 2-4 who exist and have an Actor, frozen or not
+ * (2026-12-19). For a prompt that only comes up once every player is out of the game - the
+ * "Try Again?" dialog after a lost bonus game (us.toml hook at 0x806ACDCC) - where
+ * ss_pad_active_mask would exclude everyone, since every one of them is knocked out and frozen.
+ * Personal pause menus are closed while that dialog is up (patches_ui.c ss_try_again_up), so
+ * the freeze bit can only mean "knocked out" there. Game thread only. */
+extern "C" uint32_t ss_pad_or_newly_present(uint8_t* rdram) {
+    int32_t n = MEM_BU(0x0, (int32_t)0x807FC928);           /* cc_number_of_players */
+    gpr arr = (gpr)(int32_t)MEM_W(0x0, (int32_t)0x807FC924); /* character_change_array */
+    uint32_t bits = 0;
+    if (arr == 0) {
+        return 0;
+    }
+    for (int i = 1; i < n && i < 4; i++) {
+        gpr e = arr + (gpr)i * 0x2F0;
+        if (MEM_BU(0x0, e) == 0 || MEM_W(0x4, e) == 0) {
+            continue;                                   /* does_player_exist, playerPointer */
+        }
+        bits |= s_ss_pad_newly[i];
+    }
+    return bits;
 }
 /* Does one of the players in ss_pad_active_mask hold exactly `buttons` and nothing else? */
 extern "C" int32_t ss_pad_any_exact(uint8_t* rdram, uint32_t buttons) {

@@ -16,7 +16,7 @@ namespace dk64::update_check {
      * 1.0.0-alpha < 1.0.0-alpha.2 < 1.0.0-beta < 1.0.0. A stable version like this one is offered
      * only stable releases (1.0.1, 1.1.0, ...); prereleases reach only prerelease builds.
      * Also shown on the launcher as "Splitscreen Co-op v<current_version>" (main.cpp). */
-    inline constexpr const char* current_version = "1.0.0";
+    inline constexpr const char* current_version = "1.0.1";
     inline constexpr const char* repo = "musgravebrenner/Donkey-Kong-64-UnKONGtrolled_multiplayer";
     inline constexpr const char* tag_prefix = "splitscreen-v";
 

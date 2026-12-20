@@ -154,6 +154,14 @@ def main():
                   os.path.join(repo, "include"), os.path.join(repo, "CMakeLists.txt"),
                   gen_dir] + submodule_changed_files(repo, "lib/RecompFrontend")
     need_engine = newest(engine_src) > mtime(exe) or need_recomp
+    # A patches/ change needs TWO engine builds (CMakeLists.txt: "modifying patches requires two
+    # builds to take"): the first regenerates RecompiledPatches/ (patches.c, recomp_overlays.inl)
+    # part-way through, after ninja has already decided register_patches.cpp is up to date, so the
+    # exe links the previous export table. Measured 2026-12-19: a new RECOMP_EXPORT was in
+    # recomp_overlays.inl (14:32:57) but not in the exe linked at 14:33:04, whose
+    # register_patches.cpp.obj was a day old; the mod then failed to load with "Imported function
+    # not found". The second build is incremental and picks the regenerated files up.
+    patches_changed = newest([os.path.join(repo, "patches")]) > mtime(exe)
     mod_src = [os.path.join(moddir, "src"), os.path.join(moddir, "mod.toml"),
                os.path.join(moddir, "mod.ld")]
     need_mod = newest(mod_src) > mtime(nrm_built)
@@ -224,7 +232,17 @@ def main():
                   "which every unit fails on 'stdlib.h' not found.",
                   file=sys.stderr)
             return 1
-        run([bat], repo, "engine build")
+        if patches_changed:
+            # The first pass may also FAIL to link, on `undefined symbol: <static_fn>_<old
+            # address>` (CLAUDE.md; again 2026-12-19, five symbols after functions moved in
+            # patches_ui.c): same cause, an object compiled against the previous RecompiledPatches.
+            # So the first pass is allowed to fail; the second decides.
+            print("  $ %s   (first pass: regenerates RecompiledPatches/, may fail to link)" % bat)
+            r = subprocess.run([bat], cwd=repo)
+            print("first pass exit %d; building the engine again (patches/ changed) ..." % r.returncode)
+            run([bat], repo, "engine build, second pass")
+        else:
+            run([bat], repo, "engine build")
 
     if need_mod:
         # (Patch verification already ran above, before any build.)

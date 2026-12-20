@@ -101,6 +101,16 @@ static s32 sc_coop_bananaport_stacked(u32 f);
 static s32 sc_coop_bananaport_shared(u32 f);
 static s32 sc_coop_scoff_feed(u32 f);
 static s32 sc_coop_scoff_feed_crowd(u32 f);
+static s32 sc_cs_sweep(u32 f);
+static s32 sc_cs_sweep_japes(u32 f);
+static s32 sc_cs_text_any_player(u32 f);
+static s32 sc_boss_lose(u32 f);
+static s32 sc_boss_win(u32 f);
+static s32 sc_arena_lose(u32 f);
+static s32 sc_arena_win(u32 f);
+static s32 sc_bonus_lose(u32 f);
+static s32 sc_bonus_win(u32 f);
+static s32 sc_bonus_retry(u32 f);
 
 /* The runner parses these rows (tools/ss_autotest.py list_scenarios): one per line, this shape. */
 static const AtScenario s_scenarios[] = {
@@ -112,6 +122,16 @@ static const AtScenario s_scenarios[] = {
     { "coop_bananaport_shared", sc_coop_bananaport_shared, "coop_bananaport, but every Kong stands on the source pad and a player other than player 1 presses Z: only that player warps" },
     { "coop_scoff_feed", sc_coop_scoff_feed, "Japes -> Troff 'n' Scoff: each player in turn stands on the feeding pad, and Scoff eats that player's Kong's bananas, nobody else's" },
     { "coop_scoff_feed_crowd", sc_coop_scoff_feed_crowd, "coop_scoff_feed, but the other Kongs stand right beside Scoff, nearer to him than the Kong on the pad" },
+    { "cs_sweep", sc_cs_sweep, "play every DK Isles map cutscene that is safe out of context: each goes full-screen, runs at single-player speed, ends, and leaves the split as it was" },
+    { "cs_sweep_japes", sc_cs_sweep_japes, "cs_sweep on Jungle Japes" },
+    { "cs_text_any_player", sc_cs_text_any_player, "a text bubble goes full-screen and any player's B closes it, in gameplay and in a cutscene; a paused player's B does not" },
+    { "boss_lose", sc_boss_lose, "Army Dillo (Japes) via Troff 'n' Scoff: everyone in, split, as DK; players die one by one and are knocked out (frozen, tile black) while the rest fight; the last death takes everyone to Troff 'n' Scoff" },
+    { "boss_win", sc_boss_win, "boss_lose, but the last player in collects the boss key: everyone leaves together, nobody left frozen" },
+    { "arena_lose", sc_arena_lose, "Beaver Brawl battle arena from Japes: everyone in as their own Kong; deaths knock out until the last, whose death takes everyone back to Japes" },
+    { "arena_win", sc_arena_win, "arena_lose, but the last player in survives the timer and takes the crown: everyone leaves together" },
+    { "bonus_lose", sc_bonus_lose, "Mad Maze Maul (easy) from a Japes barrel: everyone in as their own Kong; falls knock out until the last, whose fall fails the game: the Try Again prompt goes full-screen and the last player's B takes everyone back to Japes" },
+    { "bonus_win", sc_bonus_win, "bonus_lose, but the last player in wins the game: everyone leaves together" },
+    { "bonus_retry", sc_bonus_retry, "bonus_lose, but the last player answers Try Again with A: the game restarts with everyone back in, nobody knocked out or frozen, split as before" },
 };
 #define AT_SCENARIO_COUNT ((s32)(sizeof(s_scenarios) / sizeof(s_scenarios[0])))
 
@@ -1238,6 +1258,1165 @@ static s32 sc_coop_scoff_feed_body(u32 f) {
             return 0;
     }
 }
+
+/* ---- cutscenes -------------------------------------------------------- */
+/* User, 2026-12-19: "make sure all the cutscenes work. They should be fullscreen and allow any
+ * player to advance the text."
+ *
+ * Full-screen is the engine's ss_fs_update (patches_ui.c): while a story cutscene runs
+ * (is_cutscene_active == 1 and not a Tag Barrel's) or a text bubble is up, character_change_array[0]'s
+ * viewport becomes the union of every player's and only that one view is drawn. That is measured
+ * here from the game's own data - cc[0].unk270 against the union of the split rects recorded
+ * before any cutscene - and cross-checked against the engine's flag (recomp_ss_autotest_state(0)).
+ *
+ * The bank (filled at map load, code_450.c:1081): D_global_asm_807F5B10[0] is the map's,
+ * [1] the global one (GB dance and friends). Layout from patches_interpolation.h CutsceneBank:
+ * +0xCC cutscene_count, +0xD0 camera_bank (12-byte entries: point_count, point_array of
+ * function indices, length_array of ticks), +0xD4 s16 function_count, +0xD8 function_bank
+ * (0x14-byte entries: +1 command, +4/+8/+0xC params). */
+RECOMP_IMPORT("*", s32 recomp_ss_autotest_state(s32 what));
+
+typedef struct { s16 point_count; s16 unk2; s16 *point_array; s16 *length_array; } AtCamBank;
+typedef struct { u8 unk0; u8 command; u8 unk2; u8 unk3; s32 params[3]; u8 pad10[4]; } AtFuncBank;
+typedef struct {
+    u8 pad0[0xCC];
+    s16 cutscene_count;
+    u8 padCE[2];
+    AtCamBank *camera_bank;
+    s16 function_count;
+    u8 padD6[2];
+    AtFuncBank *function_bank;
+    f32 unkDC;
+} AtCsBank;
+extern AtCsBank D_global_asm_807F5B10[2];
+extern u16 D_global_asm_807F5CF4;        /* running cutscene's flags; 0x40 = waiting for text */
+extern s16 D_global_asm_807476F4;        /* running cutscene's index (after jumps) */
+extern u16 D_global_asm_807F5CF0;        /* running cutscene's current point */
+extern Actor *D_global_asm_807F5D10;     /* player 1's camera */
+extern s32 playCutscene(Actor *focus, s16 index, u8 flags);
+extern void func_global_asm_8061D4E4(Actor *camera);   /* ends the running cutscene */
+extern Actor *getSpawnerTiedActor(s16 spawn_trigger, u16 arg1);
+extern void loadText(Actor *speaker, u16 fileIndex, u8 textIndex);
+
+#define AT_FS_ACTIVE 0                   /* recomp_ss_autotest_state selectors */
+#define AT_KO_MASK 1
+
+/* The split as it stood before any cutscene: each player's rect, and their union. */
+static s16 s_vp[AT_MAX_PADS][4];
+static s16 s_vp_union[4];
+
+static void at_vp_record(void) {
+    s32 i, k;
+    for (i = 0; i < AT_MAX_PADS; i++) {
+        for (k = 0; k < 4; k++) {
+            s_vp[i][k] = (i < (s32)cc_number_of_players) ? character_change_array[i].unk270[k] : 0;
+        }
+    }
+    for (k = 0; k < 4; k++) {
+        s_vp_union[k] = s_vp[0][k];
+    }
+    for (i = 1; i < (s32)cc_number_of_players && i < AT_MAX_PADS; i++) {
+        if (s_vp[i][0] < s_vp_union[0]) s_vp_union[0] = s_vp[i][0];
+        if (s_vp[i][1] < s_vp_union[1]) s_vp_union[1] = s_vp[i][1];
+        if (s_vp[i][2] > s_vp_union[2]) s_vp_union[2] = s_vp[i][2];
+        if (s_vp[i][3] > s_vp_union[3]) s_vp_union[3] = s_vp[i][3];
+    }
+    at_prefix(-1);
+    recomp_printf(" what=note vp0=%d,%d,%d,%d union=%d,%d,%d,%d\n", (int)s_vp[0][0], (int)s_vp[0][1],
+                  (int)s_vp[0][2], (int)s_vp[0][3], (int)s_vp_union[0], (int)s_vp_union[1],
+                  (int)s_vp_union[2], (int)s_vp_union[3]);
+}
+
+/* 1 if player 1's viewport is exactly `r`. */
+static s32 at_vp0_is(const s16 *r) {
+    s32 k;
+    for (k = 0; k < 4; k++) {
+        if (character_change_array[0].unk270[k] != r[k]) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/* Encodes player 1's current rect as one number for a=, so a failing check says what it was. */
+static s32 at_vp0_code(void) {
+    return (s32)character_change_array[0].unk270[2] * 1000 + (s32)character_change_array[0].unk270[3];
+}
+
+static Actor *at_find_actor(s32 type) {
+    u16 i;
+    for (i = 0; i < D_global_asm_807FBB34; i++) {
+        Actor *a = D_global_asm_807FB930[i].unk0;
+        if (a != NULL && a->unk58 == type) {
+            return a;
+        }
+    }
+    return NULL;
+}
+
+/* Pre-scan of map-bank cutscene n, before playing it out of context.
+ *
+ * Expected length follows the camera tick (patches_interpolation.c case 1) and 8061D898
+ * (code_201B0.c:861): entering point p loads its function index and length; commands 6, 13 and
+ * 14 zero the length and fall straight through to the next point; 12 does when its length is 0;
+ * 11 ends the cutscene there; any other point holds for max(length, 1) ticks; one more tick
+ * finds the end. Measured against a 1P run before it is trusted (cs_sweep 1P is the calibration).
+ *
+ * Command 13 runs a sub-op (80627F04, code_2C910.c:170; sub-op = params[0] & 0xFF, s0 =
+ * params[1] >> 16). Out of context some of these would leave the map, change mode or Kong, move
+ * a player, or dereference a spawner-tied actor that is not loaded (no NULL checks there); those
+ * cutscenes are skipped and logged with the reason. Sub-op 8 jumps to another cutscene, and text
+ * (0x18, 0x39, 0x1E, 0x1D) waits on a bubble: both are played, but not timed. */
+#define CS_PLAY 0
+#define CS_SKIP_EMPTY 1
+#define CS_SKIP_BAD 2
+#define CS_SKIP_SUBOP 3
+#define CS_SKIP_TIED 4
+
+static s32 s_cs_subop;           /* the sub-op that caused a skip, for the log */
+static s32 s_cs_timed;           /* 1 if the expected length can be trusted */
+
+static s32 at_cs_scan(s32 n, s32 *expected) {
+    AtCsBank *b = &D_global_asm_807F5B10[0];
+    AtCamBank *cb;
+    s32 p, ticks = 0;
+    s_cs_subop = -1;
+    s_cs_timed = 1;
+    *expected = 0;
+    if (b->camera_bank == NULL || b->function_bank == NULL) {
+        return CS_SKIP_BAD;
+    }
+    cb = &b->camera_bank[n];
+    if (cb->point_count <= 0 || cb->point_array == NULL || cb->length_array == NULL) {
+        return CS_SKIP_EMPTY;
+    }
+    for (p = 0; p < cb->point_count; p++) {
+        s32 fi = cb->point_array[p];
+        s32 len = cb->length_array[p];
+        AtFuncBank *fn;
+        if (fi < 0 || fi >= b->function_count) {
+            s_cs_subop = 0x10000 + fi;    /* logged as subop= : 65536 + the bad index */
+            return CS_SKIP_BAD;
+        }
+        fn = &b->function_bank[fi];
+        if (fn->command == 13) {
+            s32 sub = fn->params[0] & 0xFF;
+            s16 s0 = (s16)(fn->params[1] >> 16);
+            s_cs_subop = sub;
+            switch (sub) {
+                /* map change, game mode, Kong change */
+                case 0x22: case 0x29: case 0x43: case 0x3D: case 0x3E: case 0x41: case 0x3F:
+                case 0x40: case 0x2B: case 0x36:
+                /* moves or poses a player */
+                case 0x00: case 0x16: case 0x20: case 0x25: case 0x33: case 0x34:
+                    return CS_SKIP_SUBOP;
+                case 0x04:
+                case 0x13:
+                    if (s0 == 0) {
+                        return CS_SKIP_SUBOP;
+                    }
+                    if (getSpawnerTiedActor(s0, 0) == NULL) {
+                        return CS_SKIP_TIED;
+                    }
+                    break;
+                case 0x06: case 0x0A: case 0x14: case 0x2A: case 0x28: case 0x37: case 0x38:
+                    if (s0 != 0 && getSpawnerTiedActor(s0, 0) == NULL) {
+                        return CS_SKIP_TIED;
+                    }
+                    break;
+                case 0x3C:
+                    if (getSpawnerTiedActor(1, 0) == NULL) {
+                        return CS_SKIP_TIED;
+                    }
+                    break;
+                case 0x08:
+                case 0x18: case 0x39: case 0x1E: case 0x1D:
+                    s_cs_timed = 0;
+                    break;
+                default:
+                    break;
+            }
+            s_cs_subop = -1;
+            continue;           /* zero ticks */
+        }
+        if (fn->command == 6 || fn->command == 14) {
+            continue;
+        }
+        if (fn->command == 12 && len == 0) {
+            continue;
+        }
+        if (fn->command == 11) {
+            break;
+        }
+        ticks += (len > 1) ? len : 1;
+    }
+    *expected = ticks + 1;
+    return CS_PLAY;
+}
+
+/* ---- scenario: cs_sweep ----------------------------------------------- */
+#define CS_FS_SAMPLE 6           /* ticks into a cutscene before judging full-screen */
+#define CS_WATCHDOG 1800         /* ticks before a cutscene is ended by force (~60 s) */
+#define CS_TEXT_NUDGE 90         /* ticks waiting on text before a player taps B */
+#define CS_SETTLE 15             /* ticks of gameplay between cutscenes */
+#define CS_SPEED_TOL_PCT 15      /* measured length within this many % of expected ... */
+#define CS_SPEED_TOL_TICKS 6     /* ... or this many ticks */
+#define CS_MAX_LEFT_MAP 4
+
+static s32 s_cs_step;            /* 0 arrive, 1 settle, 2 start next, 3 running, 4 after */
+static s32 s_cs_map;
+static s32 s_cs_n;               /* cutscene being played */
+static s32 s_cs_count;
+static s32 s_cs_expected;
+static u32 s_cs_t;
+static u32 s_cs_wait_text;
+static s32 s_cs_nudger;
+static s32 s_cs_fs_seen;
+static s32 s_cs_forced;
+static s32 s_cs_played, s_cs_skipped, s_cs_timed_ok, s_cs_timed_n, s_cs_left_map, s_cs_fs_ok;
+static s32 s_cs_ratio_sum;       /* sum of measured*100/expected over timed cutscenes */
+
+static s32 sc_cs_sweep_body(u32 f, s32 map) {
+    s32 i;
+    at_pads_neutral();
+    if (f == 0) {
+        s_cs_step = ((s32)current_map == map) ? 1 : 0;
+        s_cs_map = map;
+        s_cs_t = 0;
+        s_cs_n = 0;
+        s_cs_played = s_cs_skipped = s_cs_timed_ok = s_cs_timed_n = s_cs_left_map = s_cs_fs_ok = 0;
+        s_cs_ratio_sum = 0;
+        s_warp_streak = 0;
+        if (s_cs_step == 0) {
+            func_global_asm_805FF378((Maps)map, 0);
+        }
+        return 0;
+    }
+    s_cs_t++;
+    switch (s_cs_step) {
+        case 0:
+            if ((s32)current_map == map && at_gameplay_ready(s_players)) {
+                if (++s_warp_streak >= 60) {
+                    s_cs_step = 1;
+                    s_cs_t = 0;
+                }
+            } else {
+                s_warp_streak = 0;
+            }
+            if (s_cs_t > WARP_ARRIVE_LIMIT) {
+                at_check(-1, "arrived", 0, current_map, map);
+                return 1;
+            }
+            return 0;
+        case 1:
+            /* Calibration: the split is in place and the engine reports no full-screen view. */
+            at_check(-1, "arrived", (s32)current_map == map, current_map, map);
+            at_vp_record();
+            s_cs_count = D_global_asm_807F5B10[0].cutscene_count;
+            at_prefix(-1);
+            recomp_printf(" what=note cs_count=%d functions=%d\n", (int)s_cs_count,
+                          (int)D_global_asm_807F5B10[0].function_count);
+            at_check(-1, "bank_has_cutscenes", s_cs_count > 0, s_cs_count, 1);
+            at_check(-1, "split_before", recomp_ss_autotest_state(AT_FS_ACTIVE) == 0,
+                     recomp_ss_autotest_state(AT_FS_ACTIVE), 0);
+            if (s_players >= 2) {
+                at_check(-1, "vp0_is_a_split_tile", !at_vp0_is(s_vp_union), at_vp0_code(), 0);
+            }
+            s_cs_step = 2;
+            s_cs_t = 0;
+            return 0;
+        case 2: {
+            s32 why;
+            if ((s32)current_map != map) {
+                /* A cutscene left the map in spite of the pre-scan: come back and carry on. */
+                if (++s_cs_left_map > CS_MAX_LEFT_MAP) {
+                    at_check(-1, "stayed_on_map", 0, current_map, map);
+                    return 1;
+                }
+                if (at_gameplay_ready(s_players)) {
+                    func_global_asm_805FF378((Maps)map, 0);
+                    s_cs_step = 0;
+                    s_cs_t = 0;
+                    s_warp_streak = 0;
+                }
+                return 0;
+            }
+            if (!at_gameplay_ready(s_players)) {
+                s_cs_t = 0;
+                return 0;
+            }
+            if (s_cs_t < CS_SETTLE) {
+                return 0;
+            }
+            if (s_cs_n >= s_cs_count) {
+                at_prefix(-1);
+                recomp_printf(" what=note summary played=%d skipped=%d timed=%d timed_ok=%d fs_ok=%d left_map=%d avg_ratio_pct=%d\n",
+                              (int)s_cs_played, (int)s_cs_skipped, (int)s_cs_timed_n, (int)s_cs_timed_ok,
+                              (int)s_cs_fs_ok, (int)s_cs_left_map,
+                              (int)(s_cs_timed_n ? s_cs_ratio_sum / s_cs_timed_n : 0));
+                at_check(-1, "played_some", s_cs_played > 0, s_cs_played, 1);
+                return 1;
+            }
+            why = at_cs_scan(s_cs_n, &s_cs_expected);
+            if (why != CS_PLAY) {
+                at_prefix(-1);
+                recomp_printf(" what=note cs=%d skip=%d subop=%d\n", (int)s_cs_n, (int)why, (int)s_cs_subop);
+                s_cs_skipped++;
+                s_cs_n++;          /* s_cs_t kept: nothing ran, no need to settle again */
+                return 0;
+            }
+            at_prefix(-1);
+            recomp_printf(" what=note cs=%d play expected=%d timed=%d\n", (int)s_cs_n, (int)s_cs_expected,
+                          (int)s_cs_timed);
+            playCutscene(NULL, (s16)s_cs_n, 1);
+            s_cs_step = 3;
+            s_cs_t = 0;
+            s_cs_wait_text = 0;
+            s_cs_fs_seen = 0;
+            s_cs_forced = 0;
+            return 0;
+        }
+        case 3:
+            if (s_cs_t == 1) {
+                at_check(-1, "cutscene_started", is_cutscene_active == 1, is_cutscene_active, 1);
+                if (is_cutscene_active != 1) {
+                    s_cs_n++;
+                    s_cs_step = 2;
+                    s_cs_t = 0;
+                    return 0;
+                }
+                s_cs_played++;
+            }
+            if (is_cutscene_active == 1 && s_cs_t == CS_FS_SAMPLE && s_players >= 2) {
+                s32 eng = recomp_ss_autotest_state(AT_FS_ACTIVE);
+                s32 geo = at_vp0_is(s_vp_union);
+                s_cs_fs_seen = 1;
+                at_check(-1, "cutscene_fullscreen", eng == 1 && geo, at_vp0_code(), eng);
+                if (eng == 1 && geo) {
+                    s_cs_fs_ok++;
+                }
+            }
+            /* Waiting on a text bubble: a player who is not player 1 taps B, which is also the
+             * "any player advances text" path inside a cutscene. Rotates over the players. */
+            if (is_cutscene_active == 1 && (D_global_asm_807F5CF4 & 0x40)) {
+                if (++s_cs_wait_text >= CS_TEXT_NUDGE) {
+                    s32 pad = (s_players >= 2) ? 1 + (s_cs_nudger % (s_players - 1)) : 0;
+                    at_pad(pad, at_tap(s_cs_wait_text, 20, 3, B_BUTTON), 0, 0);
+                    if ((s_cs_wait_text % 20) == 0) {
+                        s_cs_nudger++;
+                    }
+                }
+            } else {
+                s_cs_wait_text = 0;
+            }
+            if (is_cutscene_active != 1) {
+                s32 took = (s32)s_cs_t - 1;
+                at_prefix(-1);
+                recomp_printf(" what=note cs=%d ended ticks=%d expected=%d idx_now=%d forced=%d\n", (int)s_cs_n,
+                              (int)took, (int)s_cs_expected, (int)D_global_asm_807476F4, (int)s_cs_forced);
+                if (s_cs_timed && !s_cs_forced && s_cs_expected > CS_FS_SAMPLE) {
+                    s32 diff = took - s_cs_expected;
+                    s32 tol = s_cs_expected * CS_SPEED_TOL_PCT / 100;
+                    s32 ok;
+                    if (diff < 0) diff = -diff;
+                    if (tol < CS_SPEED_TOL_TICKS) tol = CS_SPEED_TOL_TICKS;
+                    ok = diff <= tol;
+                    s_cs_timed_n++;
+                    s_cs_ratio_sum += took * 100 / s_cs_expected;
+                    if (ok) s_cs_timed_ok++;
+                    at_check(-1, "cutscene_single_player_speed", ok, took, s_cs_expected);
+                }
+                s_cs_step = 4;
+                s_cs_t = 0;
+                return 0;
+            }
+            if (s_cs_t > CS_WATCHDOG && !s_cs_forced) {
+                at_prefix(-1);
+                recomp_printf(" what=note cs=%d watchdog_end at_point=%d flags=%d\n", (int)s_cs_n,
+                              (int)D_global_asm_807F5CF0, (int)D_global_asm_807F5CF4);
+                s_cs_forced = 1;
+                func_global_asm_8061D4E4(D_global_asm_807F5D10);
+            }
+            return 0;
+        default:
+            /* After: back to the split exactly as it was, unless the cutscene changed map. */
+            if ((s32)current_map != map) {
+                at_prefix(-1);
+                recomp_printf(" what=note cs=%d left_map_to=%d\n", (int)s_cs_n, (int)current_map);
+                s_cs_n++;
+                s_cs_step = 2;
+                s_cs_t = 0;
+                return 0;
+            }
+            if (!at_gameplay_ready(s_players)) {
+                if (s_cs_t > CS_WATCHDOG) {
+                    at_check(-1, "gameplay_resumed", 0, is_cutscene_active, 0);
+                    return 1;
+                }
+                return 0;
+            }
+            if (s_cs_t < 10) {
+                return 0;
+            }
+            if (s_players >= 2) {
+                s32 eng = recomp_ss_autotest_state(AT_FS_ACTIVE);
+                at_check(-1, "split_restored", eng == 0 && at_vp0_is(s_vp[0]), at_vp0_code(), eng);
+            }
+            for (i = 0; i < s_players; i++) {
+                if (at_player(i) == NULL) {
+                    at_check(i, "has_actor_after_cutscene", 0, s_cs_n, 1);
+                }
+            }
+            s_cs_n++;
+            s_cs_step = 2;
+            s_cs_t = 0;
+            return 0;
+    }
+}
+
+static s32 sc_cs_sweep(u32 f) {
+    return sc_cs_sweep_body(f, MAP_DK_ISLES_OVERWORLD);
+}
+
+static s32 sc_cs_sweep_japes(u32 f) {
+    return sc_cs_sweep_body(f, MAP_JAPES);
+}
+
+/* ---- scenario: cs_text_any_player ------------------------------------- */
+/* The bubble (ACTOR_TEXT_BUBBLE, behaviour 806A5868) accepts input once its opening counter
+ * (aaD u16 +0) passes 15; B newly pressed closes the whole bubble (state 5, then deleted next
+ * tick). Players 2-4's B reaches it through ss_pad_or_newly (us.toml hook 0x806A5934), fed by
+ * ss_pad_snapshot from the raw pads, so it works inside a cutscene too, where the input poll
+ * zeroes every pad but player 1's. A player whose PaaD->unk1F4 has 0x20 (personal pause, or
+ * knocked out - the same bit) is masked out.
+ *
+ * Text: file 0x1F line 0, the Fungi "no bean" line, which the game itself shows in free gameplay
+ * from gPlayerPointer (done/code_A6280.c:136), so loading it here outside a cutscene is a
+ * situation the game creates. Order: each player in turn from the last to player 1 in free
+ * gameplay; then the last player while paused; then the last player inside a cutscene. */
+#define TXT_READY 15             /* bubble opening counter that unlocks input (806A5868) */
+#define TXT_OPEN_LIMIT 120
+#define TXT_CLOSE_LIMIT 20
+#define TXT_SURVIVE 20           /* ticks a paused player's B must leave the bubble alone */
+#define TXT_FREEZE_BIT 0x20      /* SS_PAUSE_FREEZE_BIT, patches_ui.c */
+
+static s32 s_tx_stage;           /* 0 free (per player), 1 paused, 2 in a cutscene, 3 done */
+static s32 s_tx_step;
+static s32 s_tx_player;
+static u32 s_tx_t;
+static s32 s_tx_cs;              /* cutscene used for stage 2 */
+
+static Actor *at_bubble(void) {
+    return at_find_actor(ACTOR_TEXT_BUBBLE);
+}
+
+static s32 at_bubble_ready(Actor *b) {
+    return b != NULL && *(u16 *)b->additional_actor_data > TXT_READY && b->control_state < 4;
+}
+
+/* The longest map-bank cutscene the sweep would play and can time, so a bubble has room. */
+static s32 at_pick_long_cutscene(void) {
+    s32 n, best = -1, best_len = 0, len;
+    for (n = 0; n < D_global_asm_807F5B10[0].cutscene_count; n++) {
+        if (at_cs_scan(n, &len) == CS_PLAY && s_cs_timed && len > best_len) {
+            best = n;
+            best_len = len;
+        }
+    }
+    at_prefix(-1);
+    recomp_printf(" what=note text_cutscene=%d expected=%d\n", (int)best, (int)best_len);
+    return best;
+}
+
+static s32 sc_cs_text_any_player(u32 f) {
+    Actor *b;
+    s32 last = s_players - 1;
+    if (f == 0) {
+        s_tx_stage = 0;
+        s_tx_step = 0;
+        s_tx_player = last;
+        s_tx_t = 0;
+        at_vp_record();
+        at_check(-1, "split_before", recomp_ss_autotest_state(AT_FS_ACTIVE) == 0,
+                 recomp_ss_autotest_state(AT_FS_ACTIVE), 0);
+        return 0;
+    }
+    at_pads_neutral();
+    s_tx_t++;
+    b = at_bubble();
+    switch (s_tx_step) {
+        case 0:
+            /* Set up the stage: gameplay settled, no bubble left over. */
+            if (!at_gameplay_ready(s_players) || b != NULL || s_tx_t < 20) {
+                if (s_tx_t > 600) {
+                    at_check(-1, "settled", 0, (s32)(b != NULL), 0);
+                    return 1;
+                }
+                return 0;
+            }
+            if (s_tx_stage == 3) {
+                return 1;
+            }
+            if (s_tx_stage == 1) {
+                if (s_players < 2) {
+                    s_tx_stage = 2;
+                    return 0;
+                }
+                /* The last player opens their own pause menu with Start. */
+                if (s_tx_t < 23) {
+                    at_pad(last, START_BUTTON, 0, 0);
+                    return 0;
+                }
+                if (s_tx_t < 40) {
+                    return 0;
+                }
+                {
+                    Actor *p = at_player(last);
+                    s32 bits = (p != NULL) ? p->PaaD->unk1F4 : 0;
+                    at_check(last, "pause_sets_freeze_bit", (bits & TXT_FREEZE_BIT) != 0, bits, TXT_FREEZE_BIT);
+                }
+                s_tx_player = last;
+            }
+            if (s_tx_stage == 2) {
+                s_tx_cs = at_pick_long_cutscene();
+                at_check(-1, "have_cutscene_for_text", s_tx_cs >= 0, s_tx_cs, 0);
+                if (s_tx_cs < 0) {
+                    return 1;
+                }
+                s_tx_player = last;
+                playCutscene(NULL, (s16)s_tx_cs, 1);
+            }
+            loadText(at_player(0), 0x1F, 0);
+            s_tx_step = 1;
+            s_tx_t = 0;
+            return 0;
+        case 1:
+            /* Wait for the bubble to accept input. */
+            if (at_bubble_ready(b)) {
+                at_check(s_tx_player, "bubble_ready", 1, (s32)s_tx_t, TXT_OPEN_LIMIT);
+                if (s_players >= 2) {
+                    s32 eng = recomp_ss_autotest_state(AT_FS_ACTIVE);
+                    at_check(-1, "bubble_fullscreen", eng == 1 && at_vp0_is(s_vp_union), at_vp0_code(), eng);
+                }
+                if (s_tx_stage == 2) {
+                    at_check(-1, "bubble_in_cutscene", is_cutscene_active == 1, is_cutscene_active, 1);
+                }
+                s_tx_step = 2;
+                s_tx_t = 0;
+            } else if (s_tx_t > TXT_OPEN_LIMIT) {
+                at_check(s_tx_player, "bubble_ready", 0, (s32)(b != NULL), 1);
+                return 1;
+            }
+            return 0;
+        case 2:
+            /* Only this player's pad presses B. */
+            if (s_tx_t <= 3) {
+                at_pad(s_tx_player, B_BUTTON, 0, 0);
+                return 0;
+            }
+            if (s_tx_stage == 1) {
+                /* Paused: the bubble must still be there. */
+                if (b == NULL || b->control_state >= 4) {
+                    at_check(s_tx_player, "paused_player_cannot_close", 0, (s32)s_tx_t, TXT_SURVIVE);
+                    s_tx_step = 4;
+                    s_tx_t = 0;
+                    return 0;
+                }
+                if (s_tx_t >= TXT_SURVIVE) {
+                    Actor *p = at_player(s_tx_player);
+                    at_check(s_tx_player, "paused_player_cannot_close", 1, (s32)s_tx_t, TXT_SURVIVE);
+                    at_prefix(s_tx_player);
+                    recomp_printf(" what=note freeze_bits_after_b=%d\n", (p != NULL) ? (int)p->PaaD->unk1F4 : -1);
+                    s_tx_step = 3;     /* the pause has closed on that B: now the same pad again */
+                    s_tx_t = 0;
+                }
+                return 0;
+            }
+            if (b == NULL) {
+                at_check(s_tx_player, (s_tx_stage == 2) ? "closed_in_cutscene_by_player" : "closed_by_player",
+                         1, (s32)s_tx_t, TXT_CLOSE_LIMIT);
+                s_tx_step = 4;
+                s_tx_t = 0;
+            } else if (s_tx_t > TXT_CLOSE_LIMIT) {
+                at_check(s_tx_player, (s_tx_stage == 2) ? "closed_in_cutscene_by_player" : "closed_by_player",
+                         0, (s32)b->control_state, 5);
+                s_tx_step = 4;
+                s_tx_t = 0;
+            }
+            return 0;
+        case 3: {
+            /* Paused stage, second half: once the pause is gone, the same B closes it. */
+            Actor *p = at_player(s_tx_player);
+            if (p != NULL && (p->PaaD->unk1F4 & TXT_FREEZE_BIT)) {
+                if (s_tx_t > 60) {
+                    at_check(s_tx_player, "pause_closed_by_b", 0, p->PaaD->unk1F4, 0);
+                    s_tx_step = 4;
+                    s_tx_t = 0;
+                }
+                return 0;
+            }
+            if (s_tx_t < 6) {
+                return 0;
+            }
+            if (s_tx_t <= 9) {
+                at_pad(s_tx_player, B_BUTTON, 0, 0);
+                return 0;
+            }
+            if (b == NULL) {
+                at_check(s_tx_player, "closed_after_unpause", 1, (s32)s_tx_t, TXT_CLOSE_LIMIT);
+                s_tx_step = 4;
+                s_tx_t = 0;
+            } else if (s_tx_t > 9 + TXT_CLOSE_LIMIT) {
+                at_check(s_tx_player, "closed_after_unpause", 0, (s32)b->control_state, 5);
+                s_tx_step = 4;
+                s_tx_t = 0;
+            }
+            return 0;
+        }
+        default:
+            /* Bubble gone: the split comes back once it and any cutscene are over. */
+            if (b != NULL || is_cutscene_active != 0) {
+                if (s_tx_stage == 2 && b == NULL && s_tx_t > 30) {
+                    /* the cutscene still has time to run: end it, it is not under test here */
+                    func_global_asm_8061D4E4(D_global_asm_807F5D10);
+                }
+                if (s_tx_t > 600) {
+                    at_check(-1, "bubble_gone", 0, (s32)(b != NULL), 0);
+                    return 1;
+                }
+                return 0;
+            }
+            if (s_tx_t < 30) {
+                return 0;
+            }
+            if (s_players >= 2) {
+                s32 eng = recomp_ss_autotest_state(AT_FS_ACTIVE);
+                at_check(-1, "split_restored", eng == 0 && at_vp0_is(s_vp[0]), at_vp0_code(), eng);
+            }
+            if (s_tx_stage == 0 && s_tx_player > 0) {
+                s_tx_player--;
+            } else {
+                s_tx_stage++;
+            }
+            s_tx_step = 0;
+            s_tx_t = 0;
+            return 0;
+    }
+}
+
+/* ---- challenges: bosses, battle arenas, bonus games ------------------- */
+/* User, 2026-12-19: "Make sure that boss fights, barrel minigames, battle pads, races and cart
+ * rides etc run as four player split screen and that if you die your screen remains black until
+ * all players die, or one player wins."
+ *
+ * One driver, one row per challenge:
+ *   1. Isles -> Japes (805FF378), then into the challenge the way the game goes in:
+ *        barrel / crown pad: 805FF9AC(map, 0, 0, 3) - the bonus barrel's state-2 call (RF
+ *          0x806813C4) and the crown pad's (code_D78D0.c:2447), which record Japes as the way back;
+ *        boss: Japes -> Troff 'n' Scoff through the portal's own 805FF9AC(0x2A, 0, 0, 2)
+ *          (code_42630.c:1387), then the boss door's plain 805FF378(boss, 0).
+ *   2. On arrival: every player is there, each in their own tile (no full-screen view once any
+ *      intro has ended), as the right Kongs (the boss's Kong for a boss, their own otherwise).
+ *   3. Players 1..N-1 are killed one at a time with the game's instant-kill hit,
+ *      func_global_asm_806C9974(p, -0x40) (what 806EE994 and the arena's own fall use): each must
+ *      be knocked out (engine's ss_out, the bit that blacks the tile), frozen (pad dead), on the
+ *      same map, while the others stay in.
+ *   4. The end, by row: the last player dies too -> the vanilla failure exit for everyone; or the
+ *      last player wins -> the vanilla win exit for everyone. Either way everyone arrives
+ *      together, nobody still frozen.
+ * In 1P there is nobody to knock out: step 3 is skipped and step 4 is the single-player baseline
+ * of the same exit, which is what calibrates the destination each row expects. */
+extern s32 func_global_asm_806C9974(u8 playerIndex, s8 arg1);
+extern void func_global_asm_806A5DF0(s16 actor, f32 x, f32 y, f32 z, s16 yaw, u8 launch, s16 flag, s32 arg7);
+
+enum { CH_VIA_BARREL = 0, CH_VIA_BOSS_DOOR = 1 };
+enum { CH_END_LOSE = 0, CH_END_WIN_BONUS = 1, CH_END_WIN_ARENA = 2, CH_END_WIN_BOSS = 3 };
+/* How a player is put out. A hit only works where health can change: the bonus games all carry
+ * map bit 0x800, which makes 806C9974 ignore it (code_CC800.c:711; measured on Mad Maze Maul,
+ * health stayed 4). Those are lost by falling - the controller's own test is y < 0
+ * (bonus/code_0.c:356-370) - so the player is dropped below the floor, as a fall off the maze. */
+enum { CH_KILL_HIT = 0, CH_KILL_FALL = 1 };
+
+typedef struct {
+    s32 map;
+    s32 via;
+    s32 boss_kong;        /* -1: every player keeps their own Kong */
+    s32 end;
+    s32 exit_map;         /* where everyone must arrive afterwards */
+    s32 key_flag;         /* CH_END_WIN_BOSS: the key's permanent flag (D_80744710) */
+    s32 kill;             /* CH_KILL_* */
+    s32 hostile;          /* 1: enemies knock players out and shove knocked-out Kongs about on their
+                           * own (the arenas: in the first 4P Beaver Brawl run the beavers put out
+                           * players 2 and 3 while player 1's death played, and moved a frozen Kong
+                           * 62 units), so other players going out is expected and a knocked-out
+                           * Kong's movement is only noted - the freeze bit is still checked */
+    s32 prompt;           /* CH_PROMPT_*: a lost bonus game ends in the "Try Again?" dialog
+                           * (ACTOR_TRY_AGAIN_DIALOG, spawned 90 frames into player 1's failure
+                           * state 0x73 - code_EFDC0.c:1210-1232, 806D1F28, 806ACC00), which waits
+                           * for A (restart) or B (back to the level) in single player too: the
+                           * first bonus_lose runs, 1P and 4P, sat on it for the full 1800 ticks */
+} AtChallenge;
+
+enum { CH_PROMPT_NONE = 0, CH_PROMPT_QUIT = 1, CH_PROMPT_RETRY = 2 };
+#define CH_PROMPT_LEAD 45        /* ticks the dialog is up before answering: its own 30-frame lead-in
+                                  * (unk168 = 0x1E, code_ACDC0.c:742) plus a frame for the layout */
+#define CH_PROMPT_REACT 60       /* ticks for the dialog to take the answer (control_state 0 -> 1) */
+
+#define CH_ARRIVE_LIMIT 2400     /* ticks: transition, intro cutscene, settle */
+#define CH_READY_STREAK 90
+#define CH_KO_LIMIT 900          /* ticks from the hit to the knock-out (death animation) */
+#define CH_FROZEN_PUSH 30        /* ticks of full stick on a knocked-out player's pad */
+#define CH_FROZEN_MAX 12         /* units it may still move (sliding) */
+#define CH_EXIT_LIMIT 1800       /* ticks from the decisive moment to the map change */
+
+static const AtChallenge *s_ch;
+static s32 s_ch_step;
+static u32 s_ch_t;
+static u32 s_ch_streak;
+static s32 s_ch_victim;
+static s32 s_ch_expect_mask;
+static f32 s_ch_x, s_ch_z;
+static Actor *s_ch_prop;         /* key / crown being collected */
+
+static void at_ch_kill(s32 p) {
+    Actor *a = at_player(p);
+    if (s_ch->kill == CH_KILL_FALL && a != NULL) {
+        a->y_position = -200.0f;
+    } else {
+        func_global_asm_806C9974((u8)p, -0x40);
+    }
+}
+
+static s32 at_ko_mask(void) {
+    return recomp_ss_autotest_state(AT_KO_MASK);
+}
+
+static s32 at_any_frozen(void) {
+    s32 i, m = 0;
+    for (i = 0; i < s_players; i++) {
+        Actor *a = at_player(i);
+        if (a != NULL && (a->PaaD->unk1F4 & TXT_FREEZE_BIT)) {
+            m |= 1 << i;
+        }
+    }
+    return m;
+}
+
+/* Every player in their own tile: no two viewports alike, no full-screen view. */
+static s32 at_split_ok(void) {
+    s32 i, j, k;
+    if (recomp_ss_autotest_state(AT_FS_ACTIVE) != 0) {
+        return 0;
+    }
+    for (i = 0; i < s_players; i++) {
+        for (j = 0; j < i; j++) {
+            s32 same = 1;
+            for (k = 0; k < 4; k++) {
+                if (character_change_array[i].unk270[k] != character_change_array[j].unk270[k]) {
+                    same = 0;
+                }
+            }
+            if (same) {
+                return 0;
+            }
+        }
+    }
+    return 1;
+}
+
+/* Arrive on `map` and stay ready for CH_READY_STREAK ticks. 1 arrived, 0 waiting, -1 timed out. */
+static s32 at_ch_arrive(s32 map) {
+    s_ch_t++;
+    if ((s32)current_map == map && at_gameplay_ready(s_players)) {
+        if (++s_ch_streak >= CH_READY_STREAK) {
+            return 1;
+        }
+    } else {
+        s_ch_streak = 0;
+    }
+    if (s_ch_t > CH_ARRIVE_LIMIT) {
+        at_check(-1, "arrived", 0, current_map, map);
+        return -1;
+    }
+    return 0;
+}
+
+static void at_ch_next(s32 step) {
+    s_ch_step = step;
+    s_ch_t = 0;
+    s_ch_streak = 0;
+}
+
+/* The decisive moment for this row's end. Returns 1 once set in motion, 0 still preparing,
+ * -1 if it cannot be done. */
+static s32 at_ch_finish(void) {
+    s32 last = s_players - 1;
+    Actor *me = at_player(last);
+    if (me == NULL) {
+        return -1;
+    }
+    switch (s_ch->end) {
+        case CH_END_LOSE:
+            at_prefix(last);
+            recomp_printf(" what=note kill_last=1\n");
+            at_ch_kill(last);
+            return 1;
+        case CH_END_WIN_BONUS: {
+            /* The controller's universal WIN state (func_bonus_80024158: control_state 0x12 ->
+             * 800264E0(1, 0xE)), the state other actors' messages put it in. Set only while it is
+             * running its game (state 0, intro over: a178 +0 >= 2). */
+            Actor *c = at_find_actor(ACTOR_MINIGAME_CONTROLLER);
+            if (c == NULL) {
+                at_check(-1, "controller_found", 0, 0, 1);
+                return -1;
+            }
+            if (c->control_state != 0 || *(u16 *)c->unk178 < 2) {
+                return 0;
+            }
+            at_prefix(last);
+            recomp_printf(" what=note win_bonus controller_state=%d intro=%d\n", (int)c->control_state,
+                          (int)*(u16 *)c->unk178);
+            c->control_state = 0x12;
+            return 1;
+        }
+        case CH_END_WIN_ARENA:
+        case CH_END_WIN_BOSS:
+            /* Two stages: make the prize (the arena's timer runs out / a boss key is dropped), then
+             * the last player walks into it - collecting it is what ends the fight. */
+            if (s_ch_prop == NULL) {
+                if (s_ch->end == CH_END_WIN_ARENA) {
+                    /* func_bonus_80024E38 case 1: timer (controller->unk11C) state 5 = survived,
+                     * which spawns ACTOR_CROWN at (588, 240, 582). */
+                    Actor *c = at_find_actor(ACTOR_BATTLE_CROWN_CONTROLLER);
+                    Actor *crown = at_find_actor(ACTOR_CROWN);
+                    if (c == NULL) {
+                        at_check(-1, "controller_found", 0, 0, 1);
+                        return -1;
+                    }
+                    if (crown == NULL) {
+                        if (c->control_state == 1 && c->unk11C != NULL && c->unk11C->control_state != 5) {
+                            at_prefix(last);
+                            recomp_printf(" what=note win_arena timer_state=%d\n", (int)c->unk11C->control_state);
+                            c->unk11C->control_state = 5;
+                        }
+                        return 0;
+                    }
+                    s_ch_prop = crown;
+                } else {
+                    /* What the boss's death runs (func_boss_80028478, KRoolGeneric.c:414) minus
+                     * the music and sparkles: ACTOR_BOSS_KEY carrying the level's key flag, here
+                     * dropped (launch 0) beside the last player rather than launched. */
+                    Actor *key = at_find_actor(ACTOR_BOSS_KEY);
+                    if (key == NULL) {
+                        at_prefix(last);
+                        recomp_printf(" what=note win_boss drop_key flag=%d\n", (int)s_ch->key_flag);
+                        func_global_asm_806A5DF0(ACTOR_BOSS_KEY, me->x_position + 60.0f, me->y_position + 20.0f,
+                                                 me->z_position, 0, 0, (s16)s_ch->key_flag, 0);
+                        return 0;
+                    }
+                    s_ch_prop = key;
+                }
+                at_prefix(last);
+                recomp_printf(" what=note prize=%d at=%d,%d,%d\n", (int)s_ch_prop->unk58, (int)s_ch_prop->x_position,
+                              (int)s_ch_prop->y_position, (int)s_ch_prop->z_position);
+                return 0;
+            }
+            /* Walk in: placed on the prize (setup), the game's own pickup does the rest. */
+            at_place(me, s_ch_prop->x_position, s_ch_prop->y_position + BP_DROP, s_ch_prop->z_position);
+            return 1;
+    }
+    return -1;
+}
+
+static s32 sc_challenge(u32 f, const AtChallenge *ch) {
+    s32 i, r;
+    if (f == 0) {
+        s_ch = ch;
+        s_ch_prop = NULL;
+        at_ch_next(0);
+        at_check(-1, "on_dk_isles", current_map == MAP_DK_ISLES_OVERWORLD, current_map, MAP_DK_ISLES_OVERWORLD);
+        func_global_asm_805FF378(MAP_JAPES, 0);
+        return 0;
+    }
+    at_pads_neutral();
+    /* Boss rows: the boss fights on for the whole test, and in the first 4P boss_win run it killed
+     * the last player (health 4 -> 2 -> 1 -> 0 between ticks 2460 and 3043) while the others were
+     * still being knocked out - the "win" became a loss, with a key dropped beside a living boss.
+     * The players the test still needs in are kept at full health (4 per melon); a player already
+     * at 0 is dying and is left alone. What is under test is the knock-outs and the ending, not
+     * the fight. */
+    if (ch->via == CH_VIA_BOSS_DOOR && s_ch_step >= 3 && s_ch_step <= 7) {
+        for (i = 0; i < s_players; i++) {
+            s32 keep = (i > s_ch_victim) || (i == s_players - 1 && ch->end != CH_END_LOSE);
+            s32 full = D_global_asm_807FC950[i].melons * 4;
+            if (keep && D_global_asm_807FC950[i].health > 0 && D_global_asm_807FC950[i].health < full) {
+                D_global_asm_807FC950[i].health = full;
+            }
+        }
+    }
+    switch (s_ch_step) {
+        case 0:
+            r = at_ch_arrive(MAP_JAPES);
+            if (r < 0) return 1;
+            if (r > 0) {
+                if (ch->via == CH_VIA_BOSS_DOOR) {
+                    func_global_asm_805FF9AC(MAP_TROFF_N_SCOFF, 0, 0, 2);
+                    at_ch_next(1);
+                } else {
+                    func_global_asm_805FF9AC((Maps)ch->map, 0, 0, 3);
+                    at_ch_next(2);
+                }
+            }
+            return 0;
+        case 1:
+            r = at_ch_arrive(MAP_TROFF_N_SCOFF);
+            if (r < 0) return 1;
+            if (r > 0) {
+                func_global_asm_805FF378((Maps)ch->map, 0);
+                at_ch_next(2);
+            }
+            return 0;
+        case 2:
+            r = at_ch_arrive(ch->map);
+            if (r < 0) return 1;
+            if (r == 0) return 0;
+            /* Arrival: the challenge as a co-op one. */
+            at_check(-1, "challenge_arrived", 1, current_map, ch->map);
+            at_check(-1, "challenge_player_count", (s32)cc_number_of_players == s_players, cc_number_of_players, s_players);
+            for (i = 0; i < s_players; i++) {
+                at_check(i, "challenge_has_actor", at_player(i) != NULL, 0, 1);
+            }
+            if (s_failed) return 1;
+            if (s_players >= 2) {
+                at_check(-1, "challenge_splitscreen", at_split_ok(), recomp_ss_autotest_state(AT_FS_ACTIVE), 0);
+            }
+            for (i = 0; i < s_players; i++) {
+                s32 k = current_character_index[i];
+                if (ch->boss_kong >= 0) {
+                    at_check(i, "challenge_kong_is_boss_kong", k == ch->boss_kong, k, ch->boss_kong);
+                } else if (i > 0) {
+                    at_check(i, "challenge_kong_distinct", k != current_character_index[0], k, current_character_index[0]);
+                }
+            }
+            at_check(-1, "nobody_out_at_start", at_ko_mask() == 0 && at_any_frozen() == 0, at_ko_mask(), at_any_frozen());
+            s_ch_victim = 0;
+            s_ch_expect_mask = 0;
+            at_ch_next(s_players >= 2 ? 3 : 6);
+            return 0;
+        case 3: {
+            /* Knock out player s_ch_victim. */
+            s32 m = at_ko_mask();
+            if (s_ch_victim >= s_players - 1) {
+                at_ch_next(6);
+                return 0;
+            }
+            if (m & (1 << s_ch_victim)) {
+                /* The game got there first (an enemy, a fall): still a knock-out, note it. */
+                at_prefix(s_ch_victim);
+                recomp_printf(" what=note already_out=1 mask=%d\n", (int)m);
+            } else {
+                at_prefix(s_ch_victim);
+                recomp_printf(" what=note kill=1 health=%d\n", (int)D_global_asm_807FC950[s_ch_victim].health);
+                at_ch_kill(s_ch_victim);
+            }
+            s_ch_expect_mask |= 1 << s_ch_victim;
+            at_ch_next(4);
+            return 0;
+        }
+        case 4: {
+            s32 m = at_ko_mask();
+            s_ch_t++;
+            if ((s32)current_map != ch->map) {
+                at_check(s_ch_victim, "no_exit_while_others_in", 0, current_map, ch->map);
+                return 1;
+            }
+            if (m & (1 << s_ch_victim)) {
+                Actor *me = at_player(s_ch_victim);
+                at_check(s_ch_victim, "knocked_out", 1, (s32)s_ch_t, CH_KO_LIMIT);
+                s_ch_x = me->x_position;
+                s_ch_z = me->z_position;
+                at_ch_next(5);
+            } else if (s_ch_t > CH_KO_LIMIT) {
+                Actor *me = at_player(s_ch_victim);
+                at_check(s_ch_victim, "knocked_out", 0, (me != NULL) ? me->control_state : -1, CH_KO_LIMIT);
+                return 1;
+            }
+            return 0;
+        }
+        case 5: {
+            /* Knocked out: frozen (their pad does nothing), the rest still in, still here. */
+            Actor *me = at_player(s_ch_victim);
+            s_ch_t++;
+            if (s_ch_t <= CH_FROZEN_PUSH) {
+                at_pad(s_ch_victim, 0, 100, 0);
+                return 0;
+            }
+            if (s_ch_t < CH_FROZEN_PUSH + 10) {
+                return 0;
+            }
+            {
+                s32 moved = at_isqrt(at_planar_dist2(me->x_position, me->z_position, s_ch_x, s_ch_z));
+                s32 m = at_ko_mask();
+                if (ch->hostile) {
+                    at_check(s_ch_victim, "knocked_out_is_frozen", (me->PaaD->unk1F4 & TXT_FREEZE_BIT) != 0,
+                             me->PaaD->unk1F4, TXT_FREEZE_BIT);
+                    at_prefix(s_ch_victim);
+                    recomp_printf(" what=note moved_while_out=%d (enemies push)\n", (int)moved);
+                    /* The fight goes on while anyone is still in, whoever else the enemies got. */
+                    at_check(s_ch_victim, "fight_goes_on", (m != (1 << s_players) - 1) && (s32)current_map == ch->map,
+                             m, s_ch_expect_mask);
+                } else {
+                    at_check(s_ch_victim, "knocked_out_is_frozen", (me->PaaD->unk1F4 & TXT_FREEZE_BIT) && moved <= CH_FROZEN_MAX,
+                             moved, CH_FROZEN_MAX);
+                    at_check(s_ch_victim, "others_still_in", (m & ~s_ch_expect_mask) == 0 && (s32)current_map == ch->map,
+                             m, s_ch_expect_mask);
+                }
+                at_check(s_ch_victim, "knocked_out_has_health", D_global_asm_807FC950[s_ch_victim].health > 0,
+                         D_global_asm_807FC950[s_ch_victim].health, 1);
+            }
+            s_ch_victim++;
+            at_ch_next(3);
+            return 0;
+        }
+        case 6:
+            /* The decisive moment. */
+            r = at_ch_finish();
+            s_ch_t++;
+            if (r < 0) return 1;
+            if (r > 0) {
+                at_ch_next((s_ch->prompt != CH_PROMPT_NONE) ? 10 : 7);
+            } else if (s_ch_t > CH_EXIT_LIMIT) {
+                at_check(-1, "finish_prepared", 0, s_ch->end, 1);
+                return 1;
+            }
+            return 0;
+        case 7:
+            /* Everyone leaves together: the map changes for all. */
+            s_ch_t++;
+            if (s_ch->end == CH_END_WIN_ARENA || s_ch->end == CH_END_WIN_BOSS) {
+                at_ch_finish();     /* keep the last player on the prize until it is taken */
+            }
+            if ((s32)current_map != ch->map) {
+                at_check(-1, "challenge_ended", 1, (s32)s_ch_t, CH_EXIT_LIMIT);
+                at_ch_next(8);
+            } else if (s_ch_t > CH_EXIT_LIMIT) {
+                at_check(-1, "challenge_ended", 0, at_ko_mask(), 0);
+                return 1;
+            }
+            return 0;
+        case 10: {
+            /* The lost game's "Try Again?" prompt comes up - and in co-op it must be visible:
+             * full-screen, because every tile is black by now (ss_try_again_up). */
+            Actor *d = at_find_actor(ACTOR_TRY_AGAIN_DIALOG);
+            s_ch_t++;
+            if (d != NULL) {
+                at_check(-1, "try_again_shown", 1, (s32)s_ch_t, CH_EXIT_LIMIT);
+                at_ch_next(11);
+            } else if ((s32)current_map != ch->map || s_ch_t > CH_EXIT_LIMIT) {
+                at_check(-1, "try_again_shown", 0, current_map, ch->map);
+                return 1;
+            }
+            return 0;
+        }
+        case 11: {
+            /* Answered from the LAST player's pad: in co-op a player other than player 1, whose pad
+             * alone the vanilla dialog reads (us.toml hook 0x806ACDCC). */
+            s32 last = s_players - 1;
+            u32 btn = (s_ch->prompt == CH_PROMPT_RETRY) ? A_BUTTON : B_BUTTON;
+            Actor *d = at_find_actor(ACTOR_TRY_AGAIN_DIALOG);
+            s_ch_t++;
+            if (s_ch_t < CH_PROMPT_LEAD) {
+                if (d == NULL) {
+                    /* Gone before anyone answered it. */
+                    at_check(last, "try_again_waits", 0, (s32)s_ch_t, CH_PROMPT_LEAD);
+                    return 1;
+                }
+                return 0;
+            }
+            if (s_ch_t == CH_PROMPT_LEAD) {
+                if (d == NULL) {
+                    at_check(last, "try_again_waits", 0, (s32)s_ch_t, CH_PROMPT_LEAD);
+                    return 1;
+                }
+                if (s_players >= 2) {
+                    at_check(-1, "try_again_fullscreen", recomp_ss_autotest_state(AT_FS_ACTIVE) == 1,
+                             recomp_ss_autotest_state(AT_FS_ACTIVE), 1);
+                }
+                at_check(-1, "try_again_waits", d->control_state == 0 && (s32)current_map == ch->map,
+                         d->control_state, 0);
+                at_prefix(last);
+                recomp_printf(" what=note answer=%s\n", (s_ch->prompt == CH_PROMPT_RETRY) ? "A" : "B");
+            }
+            if (s_ch_t < CH_PROMPT_LEAD + 3) {
+                at_pad(last, btn, 0, 0);
+                return 0;
+            }
+            if (d == NULL || d->control_state != 0 || (D_global_asm_8076A0B1 & 1)) {
+                at_check(last, "try_again_answered", 1, (s32)s_ch_t - CH_PROMPT_LEAD, CH_PROMPT_REACT);
+                at_ch_next((s_ch->prompt == CH_PROMPT_RETRY) ? 12 : 7);
+            } else if (s_ch_t > CH_PROMPT_LEAD + CH_PROMPT_REACT) {
+                at_check(last, "try_again_answered", 0, d->control_state, 1);
+                return 1;
+            }
+            return 0;
+        }
+        case 12:
+            /* Retry: the same map loads again (func_global_asm_805FF378(current_map, 0)), so wait
+             * for the load to start before waiting for arrival. */
+            s_ch_t++;
+            if (D_global_asm_8076A0B1 & 1) {
+                at_ch_next(13);
+            } else if (s_ch_t > CH_EXIT_LIMIT) {
+                at_check(-1, "retry_reloads", 0, current_map, ch->map);
+                return 1;
+            }
+            return 0;
+        case 13:
+            if (D_global_asm_8076A0B1 & 1) {
+                return 0;
+            }
+            r = at_ch_arrive(ch->map);
+            if (r < 0) return 1;
+            if (r == 0) return 0;
+            /* Everyone back in a fresh game: the knock-outs belonged to the lost attempt. */
+            at_check(-1, "retry_same_map", 1, current_map, ch->map);
+            at_check(-1, "everyone_back", (s32)cc_number_of_players == s_players, cc_number_of_players, s_players);
+            at_check(-1, "nobody_left_frozen", at_any_frozen() == 0 && at_ko_mask() == 0, at_any_frozen(), at_ko_mask());
+            if (s_players >= 2) {
+                at_check(-1, "retry_splitscreen", at_split_ok(), recomp_ss_autotest_state(AT_FS_ACTIVE), 0);
+                for (i = 1; i < s_players; i++) {
+                    at_check(i, "retry_kong_distinct", current_character_index[i] != current_character_index[0],
+                             current_character_index[i], current_character_index[0]);
+                }
+            }
+            at_check(-1, "retry_game_running", at_find_actor(ACTOR_MINIGAME_CONTROLLER) != NULL, 0, 1);
+            return 1;
+        default:
+            r = at_ch_arrive(ch->exit_map);
+            if (r < 0) return 1;
+            if (r == 0) return 0;
+            at_check(-1, "exit_map", 1, current_map, ch->exit_map);
+            at_check(-1, "everyone_back", (s32)cc_number_of_players == s_players, cc_number_of_players, s_players);
+            at_check(-1, "nobody_left_frozen", at_any_frozen() == 0 && at_ko_mask() == 0, at_any_frozen(), at_ko_mask());
+            return 1;
+    }
+}
+
+static const AtChallenge s_ch_boss_lose  = { MAP_JAPES_ARMY_DILLO, CH_VIA_BOSS_DOOR, 0, CH_END_LOSE, MAP_TROFF_N_SCOFF, 0, CH_KILL_HIT, 0 };
+static const AtChallenge s_ch_boss_win   = { MAP_JAPES_ARMY_DILLO, CH_VIA_BOSS_DOOR, 0, CH_END_WIN_BOSS, MAP_JAPES, 0x1A, CH_KILL_HIT, 0 };
+static const AtChallenge s_ch_arena_lose = { MAP_BATTLE_ARENA_BEAVER_BRAWL, CH_VIA_BARREL, -1, CH_END_LOSE, MAP_JAPES, 0, CH_KILL_HIT, 1 };
+static const AtChallenge s_ch_arena_win  = { MAP_BATTLE_ARENA_BEAVER_BRAWL, CH_VIA_BARREL, -1, CH_END_WIN_ARENA, MAP_JAPES, 0, CH_KILL_HIT, 1 };
+static const AtChallenge s_ch_bonus_lose = { MAP_MAD_MAZE_MAUL_EASY, CH_VIA_BARREL, -1, CH_END_LOSE, MAP_JAPES, 0, CH_KILL_FALL, 0, CH_PROMPT_QUIT };
+static const AtChallenge s_ch_bonus_win  = { MAP_MAD_MAZE_MAUL_EASY, CH_VIA_BARREL, -1, CH_END_WIN_BONUS, MAP_JAPES, 0, CH_KILL_FALL, 0, CH_PROMPT_NONE };
+static const AtChallenge s_ch_bonus_retry = { MAP_MAD_MAZE_MAUL_EASY, CH_VIA_BARREL, -1, CH_END_LOSE, MAP_MAD_MAZE_MAUL_EASY, 0, CH_KILL_FALL, 0, CH_PROMPT_RETRY };
+
+static s32 sc_boss_lose(u32 f)  { return sc_challenge(f, &s_ch_boss_lose); }
+static s32 sc_boss_win(u32 f)   { return sc_challenge(f, &s_ch_boss_win); }
+static s32 sc_arena_lose(u32 f) { return sc_challenge(f, &s_ch_arena_lose); }
+static s32 sc_arena_win(u32 f)  { return sc_challenge(f, &s_ch_arena_win); }
+static s32 sc_bonus_lose(u32 f) { return sc_challenge(f, &s_ch_bonus_lose); }
+static s32 sc_bonus_win(u32 f)  { return sc_challenge(f, &s_ch_bonus_win); }
+static s32 sc_bonus_retry(u32 f) { return sc_challenge(f, &s_ch_bonus_retry); }
 
 /* ---- driver ----------------------------------------------------------- */
 /* Limits in game ticks. dk64recomp_every_frame runs once per game logic tick, about 30 a second

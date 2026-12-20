@@ -4130,3 +4130,21 @@ text = """{
 func = "func_boss_80033AF0"
 before_vram = 0x80035748
 text = """{ extern void ss_as_player1_end(uint8_t*); ss_as_player1_end(rdram); }"""
+
+
+# --- splitscreen: "Try Again?" prompt answered by any player (2026-12-19) ---
+# func_global_asm_806ACCE8 (ACTOR_TRY_AGAIN_DIALOG, code_ACDC0.c:738-785, matched, spawned by
+# func_global_asm_806ACC00 when a bonus game is lost) takes its answer from player 1's pad alone:
+# A (reload the game) / B (back to the level) tested on D_global_asm_807ECD58.button. In co-op
+# that prompt only comes up once every player is out, so players 2-4 - knocked out and frozen,
+# with player 1 no better placed than them - could not answer it. 0x806ACDC8 is the only load,
+# lhu $v0, -0x32A8($v0) (D_807ECD58); $v0 is read by andi $t6,$v0,0x8000 at 0x806ACDCC and by
+# andi $t9,$v0,0x4000 in the beq's delay slot at 0x806ACDD4, then overwritten by lbu 0x15F at
+# 0x806ACDD8. 0x806ACDCC is neither a label nor a delay slot (the slot of the bne at 0x806ACDC0 is
+# 0x806ACDC4). Players 2-4 contribute newly pressed buttons (an edge, from the poll snapshot), so
+# a button held through the dialog's 30-frame lead-in does not answer it; player 1 keeps
+# vanilla's held test. ss_pad_or_newly_present counts frozen players on purpose - see there.
+[[patches.hook]]
+func = "func_global_asm_806ACCE8"
+before_vram = 0x806ACDCC
+text = """{ extern int32_t ss_adv_split(uint8_t*); extern uint32_t ss_pad_or_newly_present(uint8_t*); if (ss_adv_split(rdram)) { ctx->r2 = (gpr)(int32_t)(((uint32_t)ctx->r2 | ss_pad_or_newly_present(rdram)) & 0xFFFFu); } }"""

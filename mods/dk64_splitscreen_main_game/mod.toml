@@ -1,6 +1,6 @@
 [manifest]
 id = "dk64_splitscreen_main_game"
-version = "1.0.0"
+version = "1.0.1"
 display_name = "Main Game Splitscreen Multiplayer"
 description = "Enables local splitscreen multiplayer in the Main Game (Adventure Mode) based on unlocked Kong progression."
 authors = ["DK64 Recompiled Modding Team"]

@@ -120,6 +120,37 @@ Actor *ss_cs_cam = NULL;
 Actor *ss_cs_ctrl = NULL;
 static u8 ss_cs_reenter = 0;
 
+/* @recomp: Splitscreen - one cutscene clock per frame (2026-12-19).
+ *
+ * Measured (autotest cs_sweep, DK Isles map bank): in single player each cutscene's length matched
+ * the bank to the tick (9 timed cutscenes, 99%); in 4P the same nine ran at 24% - cutscene 1 in
+ * 31 ticks instead of 126. Every player's ACTOR_CAMERA ticks case 1 below, and the clock is
+ * global: D_global_asm_807F5CEC (ticks left in the current point) is decremented and the point
+ * advanced once PER CAMERA, so with N cameras every story cutscene played N times fast (the
+ * README's "Cutscene clock speed" entry, unconfirmed until this measurement).
+ *
+ * Now, in Adventure splitscreen, only the first camera to tick a running cutscene in a frame
+ * (object_timer) owns the clock: it alone advances the point (and runs its command - so a command
+ * still runs once), decrements the clock, the x-rotation tween and D_global_asm_807476F0, and
+ * computes the interpolation fraction D_global_asm_807F5D00. The other cameras skip exactly
+ * those statements and still frame the same shot from the same globals. Under a Tag Barrel scope
+ * the other cameras never reach case 1 (re-entered with is_cutscene_active 0 above), so the
+ * occupant's camera is the owner there. Kong Battle keeps the vanilla per-camera clock. */
+static u32 ss_cs_clock_frame = 0xFFFFFFFF;
+static Actor *ss_cs_clock_cam = NULL;
+
+static u8 ss_cs_clock_owner(Actor *cam) {
+    if (!ss_adventure_splitscreen()) {
+        return TRUE;
+    }
+    if (ss_cs_clock_frame != object_timer) {
+        ss_cs_clock_frame = object_timer;
+        ss_cs_clock_cam = cam;
+        return TRUE;
+    }
+    return cam == ss_cs_clock_cam;
+}
+
 RECOMP_PATCH void func_global_asm_8061DBD4(Actor* arg0, f32* arg1, f32* arg2, f32* arg3, f32* arg4, f32* arg5, f32* arg6, f32* arg7, f32* arg8, f32* arg9) {
     CameraPaad* AAD;
     OSTime temp_v0_9;
@@ -132,6 +163,9 @@ RECOMP_PATCH void func_global_asm_8061DBD4(Actor* arg0, f32* arg1, f32* arg2, f3
     s32 var_s1;
     u16 temp_t0;
     f32 temp_f20;
+    /* SS-INSTR BEGIN */
+    u8 ss_clock;
+    /* SS-INSTR END */
 
     /* @recomp: Splitscreen - see ss_cs_cam above. */
     if (!ss_cs_reenter && (cc_number_of_players >= 2) && (is_cutscene_active == 1) &&
@@ -278,6 +312,9 @@ RECOMP_PATCH void func_global_asm_8061DBD4(Actor* arg0, f32* arg1, f32* arg2, f3
             }
             break;
         case 1:
+            /* SS-INSTR BEGIN */
+            ss_clock = ss_cs_clock_owner(arg0); /* see ss_cs_clock_owner */
+            /* SS-INSTR END */
             temp_v0_9 = osGetTime();
             D_global_asm_807476C8 = temp_v0_9 - D_global_asm_807476D0;
             D_global_asm_807476D0 = temp_v0_9;
@@ -289,9 +326,18 @@ RECOMP_PATCH void func_global_asm_8061DBD4(Actor* arg0, f32* arg1, f32* arg2, f3
                 func_global_asm_8061B660(AAD, arg1, arg2, arg3, 0.2f, 0.1f, 50.0f, 40.0f);
             } else {
                 if (D_global_asm_807476E4 != 0) {
+                    /* SS-INSTR BEGIN */
+                    if (ss_clock) {
+                    /* SS-INSTR END */
                     D_global_asm_807476E4--;
+                    /* SS-INSTR BEGIN */
+                    }
+                    /* SS-INSTR END */
                     arg0->x_rotation = D_global_asm_807476E0 + ((f32) (D_global_asm_807476DC - D_global_asm_807476E0) * ((f32) D_global_asm_807476E4 / (f32) D_global_asm_807476E8));
                 }
+                /* SS-INSTR BEGIN */
+                if (ss_clock) {
+                /* SS-INSTR END */
                 D_global_asm_807476F0++;
                 do {
                     var_s1 = 0;
@@ -413,7 +459,13 @@ RECOMP_PATCH void func_global_asm_8061DBD4(Actor* arg0, f32* arg1, f32* arg2, f3
                         }
                     }
                 } while (var_s1);
+                /* SS-INSTR BEGIN */
+                }
+                /* SS-INSTR END */
                 if (is_cutscene_active) {
+                    /* SS-INSTR BEGIN */
+                    if (ss_clock) {
+                    /* SS-INSTR END */
                     D_global_asm_807F5CFC = D_global_asm_807476FC->camera_bank[D_global_asm_807476F4].length_array[D_global_asm_807F5CF0 - 1];
                     if (D_global_asm_807F5CFC != 1.0f) {
                         D_global_asm_807F5D00 = (D_global_asm_807F5CEC - 1) / (D_global_asm_807F5CFC - 1.0f);
@@ -423,6 +475,9 @@ RECOMP_PATCH void func_global_asm_8061DBD4(Actor* arg0, f32* arg1, f32* arg2, f3
                     if (D_global_asm_807F5CEC > 0) {
                         D_global_asm_807F5CEC--;
                     }
+                    /* SS-INSTR BEGIN */
+                    }
+                    /* SS-INSTR END */
                     switch (D_global_asm_807476FC->function_bank[D_global_asm_807F5CF2].command) {
                         case 8:
                         case 12:
