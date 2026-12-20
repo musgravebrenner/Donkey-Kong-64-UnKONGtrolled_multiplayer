@@ -403,6 +403,8 @@ text = """{
 # script's prop id (0xD0($sp), as the 0x80641578 hook reads it); setAction's entry hook then
 # re-addresses its player index to the player standing on that prop (ss_prop_action_player,
 # recomp_api.cpp). Nobody on the prop, any other caller, or outside Adventure co-op: unchanged.
+# $a0 (the action) is passed too: a scripted door's walk-out, action 90, is replicated to every
+# player (ss_prop_action_also, 2026-12-19 - Creepy Castle's entrance door).
 [[patches.hook]]
 func = "func_global_asm_8063FA48"
 before_vram = 0x8064108C
@@ -411,7 +413,7 @@ text = """{ extern void ss_mark_prop_action(uint8_t*, int32_t); if (MEM_BU(0x0, 
 [[patches.hook]]
 func = "setAction"
 before_vram = 0x806EB0C0
-text = """{ extern int32_t ss_prop_action_player(uint8_t*, int32_t); ctx->r6 = (gpr)(int32_t)ss_prop_action_player(rdram, (int32_t)ctx->r6); }"""
+text = """{ extern int32_t ss_prop_action_player(uint8_t*, int32_t, int32_t); ctx->r6 = (gpr)(int32_t)ss_prop_action_player(rdram, (int32_t)ctx->r6, (int32_t)ctx->r4); }"""
 
 # --- Bananaports: both pads of a pair can be armed at once (2026-12-18) ---
 #
@@ -1028,7 +1030,136 @@ text = "{ extern int32_t ss_adv_split(uint8_t*); if (ss_adv_split(rdram)) { ctx-
 [[patches.hook]]
 func = "func_global_asm_80679DC4"
 before_vram = 0x80679DC4
-text = """{ extern int32_t ss_drop_player_hit(uint8_t*, gpr, gpr); if (ss_drop_player_hit(rdram, ctx->r4, ctx->r5)) { return; } }"""
+text = """{ extern int32_t ss_drop_player_hit(uint8_t*, gpr, gpr, gpr); if (ss_drop_player_hit(rdram, ctx->r4, ctx->r5, ctx->r6)) { return; } }"""
+
+# --- Probe: heap exhaustion (2026-12-19) ---
+# _malloc's NULL return. Both failure paths (the beql at 0x806110FC and the fall-through at
+# 0x8061111C, after the geometry eviction 8061116C gave up) reach L_80611120, where $v0 is zeroed.
+# $s0 is the 16-aligned request size. Why this is suspected for the 4P-only draw crashes, and the
+# record format, are at ss_malloc_fail in src/game/recomp_api.cpp. Logging only; nothing changes.
+[[patches.hook]]
+func = "_malloc"
+before_vram = 0x80611120
+text = """{ extern void ss_malloc_fail(uint8_t*, gpr); ss_malloc_fail(rdram, ctx->r16); }"""
+
+# --- Per-view buffers allocated while full-screen dialogue holds D_80750AB4 at 1 (2026-12-19) ---
+# Full-screen dialogue (patches_ui.c, ss_fs_*) sets AB4 = 1 around the viewport loop; sprites
+# spawned during that loop got one view's buffers and the 4-view draw that follows read unk0[1..3]
+# as garbage: cs_sweep_japes 4P crashed in 80715E94 and boss_lose_caves 4P hung on the graphics
+# task. Each hook sits on the instruction straight after an `lbu AB4` and replaces the loaded value
+# with max(loaded, true view count); the count is 0 outside full-screen, so these are no-ops there
+# (Kong Battle and single player included). Full account at ss_fs_alloc_views, recomp_api.cpp.
+# Sprite creation, func_global_asm_80714D08 (code_119370.c:335): the loop bound $v1 is loaded at
+# 0x80715028 and re-read every iteration at 0x80715054; its last value is stored to unk20 at
+# 0x80715074 (jal delay slot), so both loads are corrected.
+[[patches.hook]]
+func = "func_global_asm_80714D08"
+before_vram = 0x8071502C
+text = """{ extern gpr ss_fs_alloc_views(uint8_t*, int32_t, gpr); ctx->r3 = ss_fs_alloc_views(rdram, 0, ctx->r3); }"""
+
+[[patches.hook]]
+func = "func_global_asm_80714D08"
+before_vram = 0x80715058
+text = """{ extern gpr ss_fs_alloc_views(uint8_t*, int32_t, gpr); ctx->r3 = ss_fs_alloc_views(rdram, 0, ctx->r3); }"""
+
+# Prop creation, func_global_asm_806368F0 (code_36880.c:1683-1684): unk14/unk18 = malloc(AB4 << 6),
+# the byte loaded into $a0 at 0x806369A8 and 0x806369C4 and shifted on the next instruction.
+[[patches.hook]]
+func = "func_global_asm_806368F0"
+before_vram = 0x806369AC
+text = """{ extern gpr ss_fs_alloc_views(uint8_t*, int32_t, gpr); ctx->r4 = ss_fs_alloc_views(rdram, 1, ctx->r4); }"""
+
+[[patches.hook]]
+func = "func_global_asm_806368F0"
+before_vram = 0x806369C8
+text = """{ extern gpr ss_fs_alloc_views(uint8_t*, int32_t, gpr); ctx->r4 = ss_fs_alloc_views(rdram, 1, ctx->r4); }"""
+
+# --- Co-op beetle races (2026-12-19): spawn the AI beetle in co-op too and end at the first
+# finisher. Gated on a beetle race map (0x0E Aztec, 0x52 Caves) with cc_number_of_players >= 2.
+# Rationale and measurements at ss_race_racers, src/game/recomp_api.cpp.
+# func_race_8002E2C8: at L_8002E310 $s4 is numRacers (vanilla: N, or 2 for one player), about to be
+# passed to the racer-table allocator 8002BBD0; co-op makes it N + 1 for the beetle's slot.
+[[patches.hook]]
+func = "func_race_8002E2C8"
+before_vram = 0x8002E310
+text = """{ extern gpr ss_race_racers(uint8_t*, gpr); ctx->r20 = ss_race_racers(rdram, ctx->r20); }"""
+
+# 0x8002E328: `bne $s0(1), $t7(cc_number_of_players), L_8002E398` skips the beetle's spawn for 2+
+# players; co-op compares 1 instead, so the beetle takes racer slot 0 as in single player.
+[[patches.hook]]
+func = "func_race_8002E2C8"
+before_vram = 0x8002E328
+text = """{ extern gpr ss_race_ai_test(uint8_t*, gpr); ctx->r15 = ss_race_ai_test(rdram, ctx->r15); }"""
+
+# func_race_8002D524 at L_8002D6E8: $s4 = racers finished, $v0 = racer count; the race ends when
+# $s4 >= $v0 - 1. Co-op ends it at the first finisher.
+[[patches.hook]]
+func = "func_race_8002D524"
+before_vram = 0x8002D6E8
+text = """{ extern gpr ss_race_end(uint8_t*, gpr, gpr); ctx->r20 = ss_race_end(rdram, ctx->r20, ctx->r2); }"""
+
+# func_race_80024690 at 0x800248FC (the jal to setAction(0x33, beetle, $a2 = 0)): the AI beetle's
+# bump knocks back the player it actually hit, not always player 0 (ss_race_bump_player).
+[[patches.hook]]
+func = "func_race_80024690"
+before_vram = 0x800248FC
+text = """{ extern gpr ss_race_bump_player(uint8_t*, gpr); ctx->r6 = ss_race_bump_player(rdram, ctx->r6); }"""
+
+# --- Sound player spin probe (2026-12-19): boss_lose_caves 4P hangs with the audio thread spinning
+# at the head of _n_handleEvent's loop (80735DBC, L_80735DE4). Bounded counters on that loop and on
+# its event pump (80735CF4) log ev=snd_spin with the evidence and break out instead of hanging.
+# Rationale and record format at ss_snd_chain_step, src/game/recomp_api.cpp.
+# Handler entry, after the prologue's stores: reset the chain counter.
+[[patches.hook]]
+func = "func_global_asm_80735DBC"
+before_vram = 0x80735DD0
+text = """{ extern void ss_snd_chain_enter(uint8_t*); ss_snd_chain_enter(rdram); }"""
+
+# Each pass of the do-while: $t4 = event, $t5 = state (just stored to 0x60($sp)). Bail = the
+# function's own early return (L_80736FA4, as for sound == NULL at 0x80735E48).
+[[patches.hook]]
+func = "func_global_asm_80735DBC"
+before_vram = 0x80735E24
+text = """{ extern int32_t ss_snd_chain_step(uint8_t*, gpr, gpr); if (ss_snd_chain_step(rdram, ctx->r12, ctx->r13)) { goto L_80736FA4; } }"""
+
+# Pump entry: reset its counter. $t6 = the sound player (stored to 0x2C($sp) by this instruction).
+[[patches.hook]]
+func = "func_global_asm_80735CF4"
+before_vram = 0x80735D04
+text = """{ extern void ss_snd_pump_enter(uint8_t*); ss_snd_pump_enter(rdram); }"""
+
+# func_global_asm_80735AA0 at 0x80735B48 (`sw $v0, 0x38($sp)` after alHeapDBAlloc for the event
+# items, count = config +4): the patch's static buffer instead (ss_snd_events_buf; the audio heap
+# cannot hold the 0x100 items patches_heap.c now asks for).
+[[patches.hook]]
+func = "func_global_asm_80735AA0"
+before_vram = 0x80735B48
+text = """{ extern gpr ss_snd_events_buf(uint8_t*, gpr, int32_t); ctx->r2 = ss_snd_events_buf(rdram, ctx->r2, (int32_t)MEM_W(0x4, (gpr)(int32_t)MEM_W(0x40, ctx->r29))); }"""
+
+# Loop head L_80735D08 (entry and every pass): an empty queue's type -1 event becomes the frame tick,
+# which the pump's own first branch re-posts, so an overflow can no longer stall the audio thread.
+# The player pointer is read back from 0x2C($sp) (stored at 0x80735D04; $t6 is clobbered by the
+# calls inside the loop).
+[[patches.hook]]
+func = "func_global_asm_80735CF4"
+before_vram = 0x80735D08
+text = """{ extern void ss_snd_rearm(uint8_t*, gpr); ss_snd_rearm(rdram, (gpr)(int32_t)MEM_W(0x2C, ctx->r29)); }"""
+
+# Before the loop reloads the next delta (0x80735D78: lw $t4, 0x4C($t3), $t3 = the player): a
+# bail stores delta 1, so `beq $t4, $zero` falls through and the pump returns normally.
+[[patches.hook]]
+func = "func_global_asm_80735CF4"
+before_vram = 0x80735D78
+text = """{ extern int32_t ss_snd_pump_step(uint8_t*, gpr); if (ss_snd_pump_step(rdram, ctx->r11)) { MEM_W(0x4C, ctx->r11) = 1; } }"""
+
+# Defensive: the sprite draw, func_global_asm_80715E94, at L_80715FE8 just before it reads
+# unk0[unk21][frame] (0x80715FEC). A view the sprite has no buffer for (unk21 >= unk20) takes the
+# function's own early-out (0x80715FE0: b L_80716EE0, v0 = $s4, the unchanged display list) instead
+# of writing through, and calling, a garbage pointer. Logs ev=sprite_view_skip; silent when correct.
+[[patches.hook]]
+func = "func_global_asm_80715E94"
+before_vram = 0x80715FE8
+text = """{ extern int32_t ss_sprite_view_guard(uint8_t*, gpr); if (ss_sprite_view_guard(rdram, ctx->r17)) { ctx->r2 = ctx->r20; goto L_80716EE0; } }"""
 
 # --- Moves are available only once learnt, as in single player ---
 # playerCanDive (done/code_EBBE0.c:187), playerCanThrowOrange (code_E4090.c:980), the vine grant
@@ -4148,3 +4279,55 @@ text = """{ extern void ss_as_player1_end(uint8_t*); ss_as_player1_end(rdram); }
 func = "func_global_asm_806ACCE8"
 before_vram = 0x806ACDCC
 text = """{ extern int32_t ss_adv_split(uint8_t*); extern uint32_t ss_pad_or_newly_present(uint8_t*); if (ss_adv_split(rdram)) { ctx->r2 = (gpr)(int32_t)(((uint32_t)ctx->r2 | ss_pad_or_newly_present(rdram)) & 0xFFFFu); } }"""
+
+# Map-change request probe (2026-12-19): func_global_asm_805FF378, the request every exit goes
+# through, at its second instruction (0x805FF37C: `sw $ra, 0x14($sp)`; $a0 map and $a1 exit still
+# live). Logs ev=mapreq with the native caller frames - see ss_mapreq_probe in recomp_api.cpp. It
+# was added to find who sends a 4P team from Creepy Castle to its lobby with the zone lockout held.
+[[patches.hook]]
+func = "func_global_asm_805FF378"
+before_vram = 0x805FF37C
+text = """{ extern void ss_mapreq_probe(uint8_t*, gpr, gpr); ss_mapreq_probe(rdram, ctx->r4, ctx->r5); }"""
+
+# Prop-script "leave the level" probe (2026-12-19): func_global_asm_8063FA48, the prop-script
+# interpreter, before it loads the instruction (0x8063FA5C: lhu $t6, 0x0($a0); $a0 the
+# instruction, $a1 the Prop_ScriptData, $a2 the prop index - also stored at 0xD0($sp) by the
+# instruction before). Logs ev=propexit for execution 0x8D - see ss_propexit_probe.
+[[patches.hook]]
+func = "func_global_asm_8063FA48"
+before_vram = 0x8063FA5C
+text = """{ extern void ss_propexit_probe(uint8_t*, gpr, gpr, gpr); ss_propexit_probe(rdram, ctx->r4, ctx->r5, ctx->r6); }"""
+
+# --- Co-op minecart rides (2026-12-20) ---
+#
+# Jungle Japes' ride spawns one cart per player already, but each cart's rider index (aaD->unk8)
+# is the spawn call's constant 0, so every cart boarded player 1. The cart's tick runs as its
+# rider, and its begin hook first sets unk8 from aaD->unk4 (the player it was spawned at).
+# Rationale: ss_minecart_begin in src/game/recomp_api.cpp.
+# The Japes cart's tick runs as its rider: entry (after gCurrentActorPointer is loaded, before the
+# frame is built) and its single exit (0x80024904, after both calls return).
+[[patches.hook]]
+func = "func_minecart_80024890"
+before_vram = 0x80024898
+text = """{ extern void ss_minecart_begin(uint8_t*); ss_minecart_begin(rdram); }"""
+
+[[patches.hook]]
+func = "func_minecart_80024890"
+before_vram = 0x80024904
+text = """{ extern void ss_minecart_end(uint8_t*); ss_minecart_end(rdram); }"""
+
+# The ride core's camera PaaD: func_minecart_8002430C reads character_change_array[0].playerPointer
+# into $t7 (0x80024338) and its PaaD at 0x80024348. Before that load, $t7 becomes the cart's own
+# player in Adventure co-op (ss_minecart_paad_player).
+[[patches.hook]]
+func = "func_minecart_8002430C"
+before_vram = 0x8002433C
+text = """{ extern gpr ss_minecart_paad_player(uint8_t*, gpr); ctx->r15 = ss_minecart_paad_player(rdram, ctx->r15); }"""
+
+# The end of the ride stops and poses every rider, not just character_change_array[0]'s:
+# func_global_asm_806C4414 (Squawks), END branch, right after setAction(0x46, NULL, 0) returns.
+# Rationale: ss_minecart_end_all in src/game/recomp_api.cpp.
+[[patches.hook]]
+func = "func_global_asm_806C4414"
+before_vram = 0x806C455C
+text = """{ extern void ss_minecart_end_all(uint8_t*); ss_minecart_end_all(rdram); }"""

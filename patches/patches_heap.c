@@ -128,6 +128,18 @@ extern ALSeqPlayer *D_global_asm_8076BF20[];
 
 u8 audio_engine[0x38000];
 
+/* SS-INSTR BEGIN */
+/* @recomp: Splitscreen (2026-12-19) - the sound player's 0x100 event items live here, not on the
+ * audio heap: the heap does not have the 5,376 extra bytes (the first build with 0x100 items
+ * crashed at boot in alEvtqNew, alHeapDBAlloc having returned NULL). The host substitutes this
+ * buffer for that allocation (us.toml hook on func_global_asm_80735AA0 at 0x80735B48,
+ * ss_snd_events_buf in recomp_api.cpp), the way 805FE544 points the display lists at a patch
+ * pool. 0x1C bytes per ALEventListItem. */
+#define SS_SND_EVENTS 0x100
+static u8 ss_snd_events[SS_SND_EVENTS * 0x1C] __attribute__((aligned(16)));
+DECLARE_FUNC(void, recomp_ss_set_snd_events, void *, s32);
+/* SS-INSTR END */
+
 // @recomp: Audio Engine
 RECOMP_PATCH void func_global_asm_80600D50(void) {
     UnkConfig spCC;
@@ -188,6 +200,23 @@ RECOMP_PATCH void func_global_asm_80600D50(void) {
     }
     func_global_asm_806010A0();
     spCC.unk4 = 0x40;
+    /* SS-INSTR BEGIN */
+    /* @recomp: Splitscreen (2026-12-19) - the sound player's event queue, 0x40 -> 0x100 items.
+     * boss_lose_caves 4P hung three runs out of three ~20 ticks after the Crystal Caves intro:
+     * the audio thread spun in the event pump 80735CF4 (ev=snd_spin kind=pump evt=65535 delta=0,
+     * playing=6, 50 of 64 sound states allocated). Type -1 / delta 0 is what alEvtqNextEvent
+     * returns when the queue is EMPTY - libultra's own comment there blames an overflow: when the
+     * free list is exhausted alEvtqPostEvent drops the post silently, and once the dropped post is
+     * the player's self-perpetuating frame tick (type 0x20, re-posted by the pump) nothing ever
+     * refills the queue. Dropped STOP/END events also leak states, hence 50 allocated for 6
+     * playing. 64 items for a 64-state pool (each state can hold several pending events) is
+     * tight in single player and overflows with four players' sounds. 0x100 x 0x1C bytes is
+     * 5,376 more bytes than the audio heap has, so they come from ss_snd_events above; ev=audioheap
+     * below logs what the heap has left after setup. The pump
+     * also re-arms its tick if the queue ever does run dry (us.toml, ss_snd_rearm). */
+    spCC.unk4 = SS_SND_EVENTS;
+    recomp_ss_set_snd_events(ss_snd_events, SS_SND_EVENTS);
+    /* SS-INSTR END */
     spCC.unk0 = 0x40;
     spCC.unk8 = 0x14;
     spCC.unk10 = 8;
@@ -196,6 +225,11 @@ RECOMP_PATCH void func_global_asm_80600D50(void) {
     func_global_asm_80737C20(4);
     func_global_asm_80737CF4(0, 4);
     func_global_asm_80601CC0();
+    /* SS-INSTR BEGIN */
+    recomp_printf("[SS] t=0 m=0 np=0 p=* ev=audioheap free=%d len=%d evtq=%d states=%d\n",
+        (int)((D_global_asm_8076D1E8.base + D_global_asm_8076D1E8.len) - D_global_asm_8076D1E8.cur),
+        (int)D_global_asm_8076D1E8.len, (int)spCC.unk4, (int)spCC.unk0);
+    /* SS-INSTR END */
 }
 
 typedef struct HeapHeader HeapHeader;

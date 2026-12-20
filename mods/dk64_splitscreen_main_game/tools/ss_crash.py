@@ -101,10 +101,11 @@ def main():
     text = open(log, "r", encoding="utf-8", errors="ignore").read()
     sessions = text.split("=== session start")
     if "--all" not in sys.argv:
-        with_av = [s for s in sessions if "AV thread=" in s]
+        # A HANG record (2026-12-19, autotest watchdog -> dk64_crash_record_hang) is a stack too.
+        with_av = [s for s in sessions if "AV thread=" in s or "HANG thread=" in s]
         sessions = with_av[-1:] if with_av else []
     if not sessions:
-        print("no access violation recorded")
+        print("no access violation or hang recorded")
         return 0
 
     frame_re = re.compile(r"DK64Recompiled\.exe\+0x([0-9A-Fa-f]+)")

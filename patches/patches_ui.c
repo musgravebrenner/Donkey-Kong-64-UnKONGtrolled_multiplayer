@@ -4115,6 +4115,19 @@ static void ss_respawn_track(u8 new_map) {
         }
         if (ss_out[i]) {
             pl->PaaD->unk1F4 |= SS_PAUSE_FREEZE_BIT; /* stays frozen while knocked out */
+            /* ...and cannot be hurt (2026-12-19). A knocked-out Kong stays in the world at its
+             * respawn point, and the fight went on hitting it: boss_lose_aztec 4P logged player 2,
+             * already out (health refilled to 4), taking Dogadon's hit 14 ticks later - control
+             * state 0x31, health 4 -> 2, knocked 64 units. Enough of that is a second death of a
+             * player who is already out. The game's own post-hit invulnerability timer is kept
+             * running instead: PaaD->unkD4 != 0 makes 806EB400, the gate in front of every hurt
+             * action, refuse them (code_EFDC0.c:99), and enemy AI (code_12E800.c:459) and
+             * 8066F400 skip the player. The player's own tick counts it down once a frame
+             * (code_CEAE0.c:515), so it lapses a few frames after the knock-out ends. The one
+             * thing it does not stop is action 0x3F, the instant death (806EB400 lets it through). */
+            if (pl->PaaD->unkD4 < 8) {
+                pl->PaaD->unkD4 = 8;
+            }
         }
         cs = pl->control_state;
         if (new_map || !ss_respawn_arrival[i].valid || (ss_respawn_arrival[i].map != current_map)) {
@@ -4930,6 +4943,14 @@ RECOMP_PATCH void func_global_asm_806E6234(void) {
     }
 }
 
+/* Maps judged on minigame coins that run in Adventure co-op: the two beetle races and the Jungle
+ * Japes minecart ride (the mod's map_coop_race_kong list). */
+extern s16 D_global_asm_80750AC4;
+static s32 ss_hud_shows_minigame_coins(void) {
+    return (current_map == MAP_AZTEC_BEETLE_RACE) || (current_map == MAP_CAVES_BEETLE_RACE) ||
+           (current_map == MAP_JAPES_MINECART);
+}
+
 Gfx *ss_adventure_hud(Gfx *dl) {
     static u8 ss_hud_logged_np = 0;
     char buf[12];
@@ -5067,6 +5088,21 @@ Gfx *ss_adventure_hud(Gfx *dl) {
         dl = ss_hud_anchor(dl, x1);
         dl = printStyledText(dl, 1, x * 8, y * 8, (u8 *)buf, 4);
         dl = ss_hud_anchor_end(dl);
+
+        /* Minigame coins, top-right (2026-12-20). The beetle races and the Japes minecart ride are
+         * judged on the coins collected (HUD item 0xB, the one global D_global_asm_80750AC4 every
+         * player's HUD points at - a team total), and 1P shows them through
+         * func_global_asm_806F8BC4(0xB, ...), which is a no-op with 2+ players (hud.c:336) - so in
+         * co-op nobody could see the count the result depends on. Gold, so it is not read as
+         * oranges. */
+        if (ss_hud_shows_minigame_coins()) {
+            gDPSetPrimColor(dl++, 0, 0, 0xFF, 0xD7, 0x00, alpha);
+            ss_hud_itoa((u16)D_global_asm_80750AC4, buf);
+            x = x1 - (s16)((getCenterOfString(1, (u8 *)buf) + 8) * 0.5f) - 4;
+            dl = ss_hud_anchor(dl, x1);
+            dl = printStyledText(dl, 1, x * 8, (y0 + 6) * 8, (u8 *)buf, 4);
+            dl = ss_hud_anchor_end(dl);
+        }
     }
     gDPPipeSync(dl++);
     /* Personal pause menus, over their own tiles. */
@@ -5106,6 +5142,10 @@ Gfx *ss_adventure_hud(Gfx *dl) {
  *      initialised while it read 1 would be overrun once it went back to N. The other render
  *      readers just loop fewer times; patches_matrix.c's AB4 == 1 path only caches an alpha
  *      that is never read again once AB4 is back to N.
+ *      2026-12-19: restricting it to the loop was not enough. Sprites are spawned DURING the
+ *      draw, and sprite creation (code_119370.c:335) sizes per-view buffers by AB4 too: 4P
+ *      crashed (Japes) and hung (Caves) as the split came back. The loop now tells the host the
+ *      true count and both allocators use it - see ss_fs_alloc_views in recomp_api.cpp.
  * Viewport 0 is player 1's camera. During a cutscene every camera runs the cutscene bank (see
  * ss_cs_cam, patches_interpolation.c), so it shows the scene whoever triggered it. Tag Barrel
  * cutscenes, which ss_cs_cam scopes to the occupant, are excluded - the others keep playing.
@@ -5114,6 +5154,7 @@ Gfx *ss_adventure_hud(Gfx *dl) {
  * not flick back to split between lines of dialogue. Restoration checks that
  * character_change_array and the map are the ones it saved from, so a map change mid-dialogue
  * (which rebuilds the array from func_global_asm_806C7C94) is never overwritten. */
+DECLARE_FUNC(void, recomp_ss_set_fs_views, u8);
 static u8 ss_fs_active = 0;
 static u8 ss_fs_latched = 0;
 static u8 ss_fs_bubble_this_frame = 0;  /* set by ss_fs_sample at the top of each draw */
@@ -5616,7 +5657,13 @@ RECOMP_PATCH void func_global_asm_805FD088(Struct805FD088 *arg0, Gfx **arg1, Gfx
         ss_fs_sample();
         {
             u8 ss_ab4 = D_global_asm_80750AB4;
-            if (ss_fs_active) {
+            u8 ss_fs_views_set = ss_fs_active;
+            if (ss_fs_views_set) {
+                /* Sprites and props created while the loop runs size their per-view buffers by
+                 * AB4; the host makes those two allocators use the true count instead (us.toml
+                 * hooks on 80714D08/806368F0, rationale at ss_fs_alloc_views in recomp_api.cpp).
+                 * Without it a sprite spawned here crashed or hung 4P once the split returned. */
+                recomp_ss_set_fs_views(ss_ab4);
                 D_global_asm_80750AB4 = 1;
             }
             dl = func_global_asm_8062BF24(dl, arg0);
@@ -5625,6 +5672,9 @@ RECOMP_PATCH void func_global_asm_805FD088(Struct805FD088 *arg0, Gfx **arg1, Gfx
              * loop's draws saw: with one full-screen view the draws already counted. */
             tick_actor_interpolation_lockdowns();
             D_global_asm_80750AB4 = ss_ab4;
+            if (ss_fs_views_set) {
+                recomp_ss_set_fs_views(0);
+            }
         }
         /* @recomp: Splitscreen - end the tiled-viewport alignment func_global_asm_8062C29C set
          * for each tile (patches_main.c), so the full-screen passes below get a normal viewport. */

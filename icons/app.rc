@@ -3,3 +3,38 @@
 3 ICON "64.ico"
 4 ICON "32.ico"
 5 ICON "16.ico"
+
+/* Version resource (2026-12-19): product, description and version for Explorer's Details tab,
+ * and one fewer "unknown file" signal for antivirus scoring of a new download - see
+ * include/dk64_version.h, which this reads. */
+#include <winver.h>
+#include "../include/dk64_version.h"
+
+VS_VERSION_INFO VERSIONINFO
+FILEVERSION     DK64_SS_VERSION_MAJOR, DK64_SS_VERSION_MINOR, DK64_SS_VERSION_PATCH, 0
+PRODUCTVERSION  DK64_SS_VERSION_MAJOR, DK64_SS_VERSION_MINOR, DK64_SS_VERSION_PATCH, 0
+FILEFLAGSMASK   VS_FFI_FILEFLAGSMASK
+FILEFLAGS       0
+FILEOS          VOS_NT_WINDOWS32
+FILETYPE        VFT_APP
+FILESUBTYPE     VFT2_UNKNOWN
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "CompanyName",      "DK64 Recompiled Splitscreen Co-op\0"
+            VALUE "FileDescription",  "Donkey Kong 64 Recompiled - Splitscreen Co-op\0"
+            VALUE "FileVersion",      DK64_SS_VERSION_STR
+            VALUE "InternalName",     "DK64Recompiled\0"
+            VALUE "LegalCopyright",   "GPL-3.0 open-source project\0"
+            VALUE "OriginalFilename", "DK64Recompiled.exe\0"
+            VALUE "ProductName",      "DK64 Recompiled Splitscreen Co-op\0"
+            VALUE "ProductVersion",   DK64_SS_VERSION_STR
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END

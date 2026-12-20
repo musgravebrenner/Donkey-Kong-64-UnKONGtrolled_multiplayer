@@ -63,6 +63,44 @@ static u32 s_frame = 0;
 static u8  s_booted = 0;
 static u8  s_last_np = 0xFF;
 static s32 s_last_map = -1;
+/* Display-list load (2026-12-19). Two 4P-only crashes (Frantic Factory on arrival, Japes
+ * cutscene 8 in fullscreen) are write faults deep inside the draw (805FD088 -> 8062BF24 ->
+ * 8062C29C -> ...), and 1P passes both. D_8076A088 is the length, in Gfx, of the frame's display
+ * list as 805FE71C closes it, and D_8076A058 is the buffer capacity that 805FE544 sized at map load
+ * (patches_main.c: n * 12000, or a flat 24000 when D_807FBB64 & 1). The peak is per map; ev=dl
+ * fires the first time it crosses 50/75/90% so a crash right after still has the evidence. */
+extern s32 D_global_asm_8076A058;
+extern s32 D_global_asm_8076A088;
+static s32 s_dl_peak = 0;
+static u8  s_dl_band = 0;
+/* Heap headroom (2026-12-19). The Factory crash above turned out to be _malloc returning NULL
+ * (heap exhausted), not the display list. Arena 0's free list starts at D_807F0990 (its tail
+ * field; heap.c 806111F8 best-fits along it): block +4 = free size, +8 = next. Sampled every
+ * SS_HEAP_PERIOD frames; the per-map minimum is the headroom figure, and in KB. */
+#define SS_HEAP_PERIOD 30
+extern u8 *D_global_asm_807F0990;
+static s32 s_heap_free_kb = -1;
+static s32 s_heap_big_kb = -1;
+static s32 s_heap_min_kb = -1;
+static void ss_heap_sample(void) {
+    u8 *b = D_global_asm_807F0990;
+    u32 total = 0, big = 0;
+    s32 n = 0;
+    while (b != NULL && n < 4096) {
+        u32 sz = *(u32 *)(b + 4);
+        total += sz;
+        if (sz > big) {
+            big = sz;
+        }
+        b = *(u8 **)(b + 8);
+        n++;
+    }
+    s_heap_free_kb = (s32)(total >> 10);
+    s_heap_big_kb = (s32)(big >> 10);
+    if (s_heap_min_kb < 0 || s_heap_free_kb < s_heap_min_kb) {
+        s_heap_min_kb = s_heap_free_kb;
+    }
+}
 /* Set by the mod each frame. Some invariants only hold once we have forced
  * Adventure splitscreen - in Kong Battle and on the character-select screen two
  * players sharing a Kong is legal, so checking it there is a false positive. */
@@ -507,6 +545,9 @@ void ss_telemetry_map_load(void) {
                   (int)s_last_map, (int)is_cutscene_active,
                   (int)is_autowalking, (unsigned int)global_properties_bitfield);
     s_last_map = (s32)current_map;
+    s_dl_peak = 0;
+    s_dl_band = 0;
+    s_heap_min_kb = -1;
 
     /* Force the next sample to emit every player's full state, so the log
      * always carries a complete snapshot right after a transition instead of
@@ -544,6 +585,32 @@ void ss_telemetry_frame(void) {
         s_last_np = cc_number_of_players;
     }
 
+    if ((s_frame % SS_HEAP_PERIOD) == 0) {
+        ss_heap_sample();
+    }
+
+    if (D_global_asm_8076A088 > s_dl_peak) {
+        s32 cap = D_global_asm_8076A058;
+        u8 band = 0;
+        s_dl_peak = D_global_asm_8076A088;
+        if (cap > 0) {
+            if (s_dl_peak * 10 >= cap * 9) {
+                band = 3;
+            } else if (s_dl_peak * 4 >= cap * 3) {
+                band = 2;
+            } else if (s_dl_peak * 2 >= cap) {
+                band = 1;
+            }
+        }
+        if (band > s_dl_band) {
+            s_dl_band = band;
+            ss_prefix(0xFF, "dl");
+            recomp_printf(" used=%d cap=%d pct=%d np=%d\n", (int)s_dl_peak, (int)cap,
+                          (int)(cap > 0 ? (s_dl_peak * 100) / cap : 0),
+                          (int)cc_number_of_players);
+        }
+    }
+
     np = cc_number_of_players;
     if (np > SS_MAX_PLAYERS) {
         np = SS_MAX_PLAYERS;
@@ -579,10 +646,12 @@ void ss_telemetry_frame(void) {
             }
         }
         ss_prefix(0xFF, "hb");
-        recomp_printf(" alive=%d cut=%d autowalk=%d ccidx=%d adv=%d\n",
+        recomp_printf(" alive=%d cut=%d autowalk=%d ccidx=%d adv=%d dl=%d dlpk=%d dlcap=%d hfree=%d hbig=%d hmin=%d\n",
                       (int)alive, (int)is_cutscene_active,
                       (int)is_autowalking, (int)cc_player_index,
-                      (int)s_adventure);
+                      (int)s_adventure, (int)D_global_asm_8076A088, (int)s_dl_peak,
+                      (int)D_global_asm_8076A058, (int)s_heap_free_kb, (int)s_heap_big_kb,
+                      (int)s_heap_min_kb);
     }
 #endif
 #endif /* SS_LOG_LEVEL > 0 */

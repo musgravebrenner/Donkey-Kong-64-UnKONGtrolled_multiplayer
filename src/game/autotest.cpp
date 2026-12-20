@@ -64,6 +64,10 @@
 #include "recompinput/input_state.h"
 #include "dk64_autotest.h"
 
+#ifdef _WIN32
+void dk64_crash_record_hang(void* thread);   /* src/main/main.cpp */
+#endif
+
 namespace {
     constexpr int max_pads = 4;
     /* Seconds without a tick, once ticking has started, before the run is declared HANG. Map
@@ -95,6 +99,9 @@ namespace {
     std::atomic<bool> s_error{ false };
     std::atomic<bool> s_exiting{ false };
     char s_error_msg[512] = {};
+    /* The game thread, captured on its first tick, so a HANG can record where it is stuck
+     * (dk64_crash_record_hang, src/main/main.cpp). */
+    std::atomic<void*> s_game_thread{ nullptr };
 
     int64_t elapsed_ms() {
         return std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -176,6 +183,9 @@ namespace {
                 finish("NO_MOD", 4);
             }
             if (ticks != 0 && ms - s_last_tick_ms.load() > (int64_t)HANG_LIMIT_S * 1000) {
+#ifdef _WIN32
+                dk64_crash_record_hang(s_game_thread.load());
+#endif
                 finish("HANG", 5);
             }
             if (ms > (int64_t)s_timeout_s * 1000) {
@@ -314,6 +324,15 @@ extern "C" void recomp_autotest_tick(uint8_t* rdram, recomp_context* ctx) {
         return;
     }
     s_phase.store(_arg<0, int32_t>(rdram, ctx), std::memory_order_relaxed);
+#ifdef _WIN32
+    if (s_game_thread.load(std::memory_order_relaxed) == nullptr) {
+        HANDLE h = nullptr;
+        if (DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &h,
+                THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, FALSE, 0)) {
+            s_game_thread.store(h);
+        }
+    }
+#endif
     s_ticks.fetch_add(1, std::memory_order_relaxed);
     s_last_tick_ms.store(elapsed_ms(), std::memory_order_relaxed);
 }

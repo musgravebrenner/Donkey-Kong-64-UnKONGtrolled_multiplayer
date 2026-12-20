@@ -1,5 +1,5 @@
 diff --git a/recompinput/include/recompinput/input_state.h b/recompinput/include/recompinput/input_state.h
-index 1961e29..908fdbf 100644
+index 1961e29..b75ce27 100644
 --- a/recompinput/include/recompinput/input_state.h
 +++ b/recompinput/include/recompinput/input_state.h
 @@ -1,6 +1,7 @@
@@ -10,7 +10,7 @@ index 1961e29..908fdbf 100644
  
  // disable warning: '/*' within block comment [-Wcomment] for GamepadMotion.hpp
  #pragma GCC diagnostic push
-@@ -12,6 +13,34 @@
+@@ -12,6 +13,39 @@
  #include "recompinput/recompinput.h"
  
  namespace recompinput {
@@ -41,11 +41,16 @@ index 1961e29..908fdbf 100644
 +     * host thread about to end the process (the autotest watchdog, src/game/autotest.cpp), so
 +     * the last records survive. Safe only off the game thread: it does stdio. */
 +    void dbg_flush();
++    /* The same drain for the crash recorder (dk64_crash_veh, src/main/main.cpp), which runs on the
++     * faulting thread: a record pushed in the crashing frame is otherwise lost, because the logger
++     * thread drains only every 100 ms. It only tries the lock, so a fault inside the logger's own
++     * stdio cannot deadlock the handler. Returns false if it could not. */
++    bool dbg_flush_try();
 +
      struct ControllerState {
          SDL_GameController* controller;
          std::array<float, 3> latest_accelerometer;
-@@ -44,6 +73,7 @@ namespace recompinput {
+@@ -44,6 +78,7 @@ namespace recompinput {
      bool all_input_disabled();
      ControllerState &get_controller_state(SDL_JoystickID joystick_id);
      SDL_GameController *get_controller_from_joystick_id(SDL_JoystickID joystick_id);
@@ -110,7 +115,7 @@ index 6c59b61..ad31307 100644
  
      namespace playerassignment {
 diff --git a/recompinput/src/input_state.cpp b/recompinput/src/input_state.cpp
-index 03ed871..e3c6526 100644
+index 03ed871..0b7f5ab 100644
 --- a/recompinput/src/input_state.cpp
 +++ b/recompinput/src/input_state.cpp
 @@ -1,7 +1,13 @@
@@ -127,7 +132,7 @@ index 03ed871..e3c6526 100644
  
  #include "recompinput/recompinput.h"
  #include "recompinput/input_state.h"
-@@ -14,6 +20,191 @@ using namespace recompinput;
+@@ -14,6 +20,207 @@ using namespace recompinput;
  template <typename T>
  using InputArray = std::array<T, max_num_players_supported>;
  
@@ -241,8 +246,24 @@ index 03ed871..e3c6526 100644
 +
 +/* The logger thread's drain, shared with the autotest watchdog (src/game/autotest.cpp), which
 + * calls it just before ending the process so the run's last records reach the file. */
++static void dbg_drain_locked();
++
 +void recompinput::dbg_flush() {
 +    std::lock_guard lock{ dbg_mutex };
++    dbg_drain_locked();
++}
++
++bool recompinput::dbg_flush_try() {
++    std::unique_lock lock{ dbg_mutex, std::try_to_lock };
++    if (!lock.owns_lock()) {
++        return false;
++    }
++    dbg_drain_locked();
++    return true;
++}
++
++/* Caller holds dbg_mutex. */
++static void dbg_drain_locked() {
 +    size_t write_pos = dbg_ring_write.load(std::memory_order_relaxed);
 +    if (write_pos == dbg_ring_read) {
 +        return;
@@ -319,7 +340,7 @@ index 03ed871..e3c6526 100644
  static struct {
      const Uint8* keys = nullptr;
      SDL_Keymod keymod = SDL_Keymod::KMOD_NONE;
-@@ -66,6 +257,11 @@ void recompinput::poll_inputs() {
+@@ -66,6 +273,11 @@ void recompinput::poll_inputs() {
          InputState.mouse_delta = InputState.pending_mouse_delta;
          InputState.pending_mouse_delta = { 0.0f, 0.0f };
      }
@@ -331,7 +352,7 @@ index 03ed871..e3c6526 100644
  }
  
  void recompinput::set_rumble(int controller_num, bool on) {
-@@ -138,21 +334,28 @@ bool controller_button_state(int controller_num, int32_t input_id) {
+@@ -138,21 +350,28 @@ bool controller_button_state(int controller_num, int32_t input_id) {
      if (input_id >= 0 && input_id < SDL_GameControllerButton::SDL_CONTROLLER_BUTTON_MAX) {
          SDL_GameControllerButton button = (SDL_GameControllerButton)input_id;
          bool ret = false;
@@ -360,7 +381,7 @@ index 03ed871..e3c6526 100644
          return ret;
      }
      return false;
-@@ -165,6 +368,7 @@ float controller_axis_state(int controller_num, int32_t input_id, bool allow_sup
+@@ -165,6 +384,7 @@ float controller_axis_state(int controller_num, int32_t input_id, bool allow_sup
          SDL_GameControllerAxis axis = (SDL_GameControllerAxis)(abs(input_id) - 1);
          bool negative_range = input_id < 0;
          float ret = 0.0f;
@@ -368,7 +389,7 @@ index 03ed871..e3c6526 100644
  
          {
              auto gather_axis_state = [&](SDL_GameController* controller) {
-@@ -193,12 +397,15 @@ float controller_axis_state(int controller_num, int32_t input_id, bool allow_sup
+@@ -193,12 +413,15 @@ float controller_axis_state(int controller_num, int32_t input_id, bool allow_sup
              }
              else {
                  auto &player = recompinput::players::get_player(controller_num);
@@ -384,7 +405,7 @@ index 03ed871..e3c6526 100644
          return std::clamp(ret, 0.0f, 1.0f);
      }
      return false;
-@@ -388,6 +595,11 @@ SDL_GameController *recompinput::get_controller_from_joystick_id(SDL_JoystickID
+@@ -388,6 +611,11 @@ SDL_GameController *recompinput::get_controller_from_joystick_id(SDL_JoystickID
      return nullptr;
  }
  

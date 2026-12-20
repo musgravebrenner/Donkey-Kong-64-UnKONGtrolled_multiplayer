@@ -5,6 +5,8 @@
 #include <string>
 #include <vector>
 
+#include "dk64_version.h"
+
 /* Update checker (2026-12-19). At startup a background thread asks the GitHub API for the fork's
  * releases; if one is newer than this build, the launcher offers to open its release page.
  * src/game/update_check.cpp has the flow and the environment overrides; the pure version and
@@ -15,8 +17,9 @@ namespace dk64::update_check {
      * its own release as an update to everyone who installs it. Semver precedence applies, so
      * 1.0.0-alpha < 1.0.0-alpha.2 < 1.0.0-beta < 1.0.0. A stable version like this one is offered
      * only stable releases (1.0.1, 1.1.0, ...); prereleases reach only prerelease builds.
-     * Also shown on the launcher as "Splitscreen Co-op v<current_version>" (main.cpp). */
-    inline constexpr const char* current_version = "1.0.1";
+     * Also shown on the launcher as "Splitscreen Co-op v<current_version>" (main.cpp), and in the
+     * exe's version resource (icons/app.rc). Set in dk64_version.h, the one place to bump it. */
+    inline constexpr const char* current_version = DK64_SS_VERSION_STR;
     inline constexpr const char* repo = "musgravebrenner/Donkey-Kong-64-UnKONGtrolled_multiplayer";
     inline constexpr const char* tag_prefix = "splitscreen-v";
 

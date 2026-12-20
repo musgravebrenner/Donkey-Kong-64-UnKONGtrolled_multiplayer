@@ -199,6 +199,30 @@ extern s32 D_global_asm_8076A058;
 extern Gfx *D_global_asm_8076A050[];
 extern s32 D_global_asm_8076A088;
 
+/* SS-INSTR BEGIN */
+/* Display lists out of the heap (splitscreen, 2026-12-19).
+ *
+ * The frame's two display lists were _malloc'd from arena 0 at every map load, n * 12000 Gfx each
+ * (the recomp's quadrupling of vanilla's n * 3000): 192 KB in 1P but 768 KB in 4P, where n is the
+ * co-op player count (splitscreen_main.c sets D_80750AC0 before this runs). Arena 0 is ~5.5 MB, and
+ * four views also keep the union of four visible chunk sets loaded, so 4P ran out of heap in the
+ * big levels: autotest boss_lose_factory 4P crashed on arrival in Frantic Factory, twice, writing
+ * NULL+0x14 at 0x8065E6A8 in 8065E634, the geometry cache's insert, through an unchecked _malloc
+ * result (_malloc returns NULL at 0x80611120 once 8061116C can evict nothing more). 1P passes the
+ * same route. Measured use is far below the size: the telemetry heartbeat (ss_telemetry.c, dl=)
+ * showed a peak of 4415 Gfx of 48000 on DK Isles in 4P.
+ *
+ * So the buffers live here, in patch memory above 8 MB, which the renderer already reads a root
+ * display list from (boot_logos_patches.c's gfxArena goes through the same submit, 80610044).
+ * Nothing frees them: every reader of D_8076A050 in RecompiledFuncs (805FC2B0, 805FD088,
+ * 805FE71C, 8070A934, 8070AC74, the arcade and Jetpac overlays) only writes or submits the list;
+ * the heap reset at map load is what used to reclaim them. The largest request is 4 * 12000 (or
+ * the flat 24000 when D_807FBB64 & 1); a mod that raises the allocation past the pool through
+ * recomp_adjust_dl_allocation still gets heap, as before. */
+#define SS_DL_POOL_GFX 48000
+static Gfx ss_dl_pool[2][SS_DL_POOL_GFX];
+/* SS-INSTR END */
+
 // @recomp: DL Allocation handler
 RECOMP_PATCH void func_global_asm_805FE544(u8 arg0) {
     s32 temp;
@@ -223,8 +247,17 @@ RECOMP_PATCH void func_global_asm_805FE544(u8 arg0) {
         }
         D_global_asm_8076A058 = arg0 * temp;
     }
+    /* SS-INSTR BEGIN */
+    if (D_global_asm_8076A058 <= SS_DL_POOL_GFX) {
+        D_global_asm_8076A050[0] = ss_dl_pool[0];
+        D_global_asm_8076A050[1] = ss_dl_pool[1];
+    } else {
+    /* SS-INSTR END */
     D_global_asm_8076A050[0] = _malloc(D_global_asm_8076A058 * sizeof(Gfx));
     D_global_asm_8076A050[1] = _malloc(D_global_asm_8076A058 * sizeof(Gfx));
+    /* SS-INSTR BEGIN */
+    }
+    /* SS-INSTR END */
     func_global_asm_805FE71C(func_global_asm_805FE634(D_global_asm_8076A050[0], 0), 0, &D_global_asm_8076A088, 1);
     func_global_asm_805FE71C(func_global_asm_805FE634(D_global_asm_8076A050[1], 1), 1, &D_global_asm_8076A088, 1);
 }

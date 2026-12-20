@@ -112,10 +112,29 @@ def link_or_copy(src, dst):
         shutil.copy2(src, dst)
 
 
+KEEP_FAILED_RUNS = 30
+
+
+def run_passed(path):
+    try:
+        with open(os.path.join(path, "result.txt"), "r", encoding="utf-8", errors="replace") as f:
+            return "result=PASS" in f.read()
+    except OSError:
+        return False
+
+
 def prune_runs(base):
-    runs = sorted(d for d in os.listdir(base) if os.path.isdir(os.path.join(base, d)))
-    for d in runs[:-KEEP_RUNS]:
-        shutil.rmtree(os.path.join(base, d), ignore_errors=True)
+    # Keep the newest KEEP_RUNS runs, and beyond that every run that did not PASS (up to
+    # KEEP_FAILED_RUNS of them): a batch of 17 scenarios once pruned its own two failures before they
+    # could be read (2026-12-19), which is exactly the evidence a batch exists to produce.
+    runs = sorted(d for d in os.listdir(base) if os.path.isdir(os.path.join(base, d))
+                  and d[:8].isdigit())
+    old = runs[:-KEEP_RUNS]
+    failed = [d for d in old if not run_passed(os.path.join(base, d))]
+    keep = set(failed[-KEEP_FAILED_RUNS:])
+    for d in old:
+        if d not in keep:
+            shutil.rmtree(os.path.join(base, d), ignore_errors=True)
 
 
 def build_home(home, user_dir, nrm, save):

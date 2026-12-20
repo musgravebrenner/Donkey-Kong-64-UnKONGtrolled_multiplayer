@@ -193,13 +193,85 @@ extern "C" void ss_mark_prop_action(uint8_t* rdram, int32_t prop) {
     ss_tb_set(15, 0x10000u | (uint16_t)prop);
 }
 
-extern "C" int32_t ss_prop_action_player(uint8_t* rdram, int32_t player) {
+/* A scripted door's arrival walk-out is everyone's (2026-12-19). Creepy Castle's entrance from its
+ * lobby is a scripted door, prop 201, whose script (dumped by ev=propscript, boss_lose_castle 4P)
+ * runs: state 1 + a player within 250 (condition 0x13) -> open, cutscene 29, setAction(90, NULL, 0)
+ * -> control state 0x88, the walk out of the doorway (806F0700); state 2 -> timer -> state 3, armed;
+ * state 3 + a PLAYER TOUCHING THE DOOR (condition 0x10, args 1,1: unk5C == 1 and the colliding
+ * actor's class & 1) -> cutscene 30, setAction(89) -> 0x87 walk in; state 4 -> timer -> execution
+ * 0x8D, which leaves the level (80600044 -> 805FF378(lobby, 1)) with no lockout test. Every co-op
+ * player spawns inside the doorway, but the walk-out went to player index 0 only (execution 0x19
+ * hardcodes it), so players 2-4 stood in the door until it armed, touched it, and took the whole
+ * team to the Castle Lobby: ev=propexit at that moment had p1-p3 at the spawn (316,391,412), cs 12.
+ * Measured three runs out of three; the 1P route through the same door passes. So action 90 from a
+ * prop script is replicated to every other player, exactly as setAction(90, NULL, i) would store it
+ * (code_EFDC0.c:35: action_initiated +0x29C only if higher, unk2A0 = NULL, unk2A8/AC/B0 =
+ * D_807FD6F0[0..2]); each runs 806F0700 in its own tick. Other prop actions stay with the one player
+ * on the prop - the Troff 'n' Scoff feeding pose must not pose everyone. Log: ev=propaction_also. */
+/* The action alone is not enough. 806F0700 (code_EFDC0.c:1414) teleports the Kong to
+ * PaaD->unk22C/230/234 and shrinks it, and the 0x88 handler (806DF280, code_D78D0.c) then moves it
+ * by PaaD->unk220/228 each frame while it grows back. Those are written for player 1 only -
+ * execution 0x78, for one, writes character_change_array->playerPointer->PaaD (code_42630.c:1170).
+ * The first version replicated just the action: players 2-4 were put at (0,0,0), fell out of the
+ * world and died (boss_lose_castle 4P, 2026-12-19: p=1 cs 136 at x=0 z=0, then cs 57, hp 0). So
+ * player 1's walk-out block, PaaD +0x220..+0x234 (velocity x,y,z then start x,y,z; PaaD at Actor
+ * +0x174), is copied to each player the action is handed to. */
+/* setAction(action, NULL, i) for character_change_array record e, exactly as code_EFDC0.c:35
+ * stores it: only if higher than what is pending; unk2A0 = NULL; unk2A8/AC/B0 = D_807FD6F0[0..2].
+ * The player runs it in their own tick (806EB194). Returns 1 if stored. */
+static int32_t ss_set_action_null(uint8_t* rdram, gpr e, int32_t action) {
+    if (MEM_H(0x29C, e) >= (int16_t)action) return 0;
+    MEM_H(0x29C, e) = (int16_t)action;
+    MEM_W(0x2A0, e) = 0;
+    MEM_W(0x2A8, e) = MEM_W(0x0, (int32_t)0x807FD6F0);
+    MEM_W(0x2AC, e) = MEM_W(0x4, (int32_t)0x807FD6F0);
+    MEM_W(0x2B0, e) = MEM_W(0x8, (int32_t)0x807FD6F0);
+    return 1;
+}
+
+#define SS_ACTION_DOOR_WALK_OUT 90
+static void ss_prop_action_also(uint8_t* rdram, int32_t action, int32_t prop) {
+    int32_t n = MEM_BU(0x0, (int32_t)0x807FC928);
+    gpr arr = (gpr)(int32_t)MEM_W(0x0, (int32_t)0x807FC924);
+    gpr p0, src;
+    union { uint32_t u; float f; } sx, sy, sz;
+    if (arr == 0) return;
+    p0 = (gpr)(int32_t)MEM_W(0x4, arr);
+    src = p0 != 0 ? (gpr)(int32_t)MEM_W(0x174, p0) : 0;
+    if (src == 0) return;
+    sx.u = (uint32_t)MEM_W(0x22C, src); sy.u = (uint32_t)MEM_W(0x230, src); sz.u = (uint32_t)MEM_W(0x234, src);
+    if (n > 4) n = 4;
+    for (int32_t i = 1; i < n; i++) {
+        gpr e = arr + (gpr)i * 0x2F0;
+        gpr pl = (gpr)(int32_t)MEM_W(0x4, e);
+        gpr dst = pl != 0 ? (gpr)(int32_t)MEM_W(0x174, pl) : 0;
+        if (MEM_BU(0x0, e) == 0 || dst == 0) continue;
+        if (MEM_H(0x29C, e) >= (int16_t)action) continue;
+        for (int32_t off = 0x220; off <= 0x234; off += 4) {
+            MEM_W(off, dst) = MEM_W(off, src);
+        }
+        ss_set_action_null(rdram, e, action);
+        ss_push_s("[SS] t=0 m="); ss_push_i(MEM_W(0x0, (int32_t)0x8076A0A8));
+        ss_push_s(" np=");        ss_push_i(MEM_BU(0x0, (int32_t)0x807FC928));
+        ss_push_s(" p=");         ss_push_i(i);
+        ss_push_s(" ev=propaction_also prop="); ss_push_i(prop);
+        ss_push_s(" action=");    ss_push_i(action);
+        ss_push_s(" from=");      ss_push_i((int32_t)sx.f); ss_push_c(',');
+        ss_push_i((int32_t)sy.f); ss_push_c(','); ss_push_i((int32_t)sz.f);
+        ss_push_c((char)10);
+    }
+}
+
+extern "C" int32_t ss_prop_action_player(uint8_t* rdram, int32_t player, int32_t action) {
     uint32_t mark = ss_tb_get(15);
     int32_t prop, k;
     if (mark == 0) return player;
     ss_tb_set(15, 0);
     if ((player & 0xFF) != 0 || !ss_adv_split(rdram)) return player;
     prop = (int16_t)(mark & 0xFFFF);
+    if ((int16_t)action == SS_ACTION_DOOR_WALK_OUT) {
+        ss_prop_action_also(rdram, (int16_t)action, prop);
+    }
     k = ss_pad_occupant(rdram, prop, MEM_W(0x0, (int32_t)0x8076A0A8) == 42
                                          ? (gpr)(int32_t)MEM_W(0x0, (int32_t)0x80754280) : 0);
     if (k > 0) {
@@ -297,12 +369,65 @@ extern "C" int32_t ss_scoff_feeder(uint8_t* rdram, gpr self, gpr hud) {
  * (code_A2F10.c, ~line 286) calls setAction directly with the orange as the source, and it hurts
  * every player but the thrower.
  *
- * Each drop is logged as ev=pvp_drop (capped at 32 per session), so a log shows the fix firing. */
-extern "C" int32_t ss_drop_player_hit(uint8_t* rdram, gpr victim, gpr source) {
+ * Each drop is logged as ev=pvp_drop (capped at 32 per session), so a log shows the fix firing.
+ *
+ * --- Deliberate attacks still land (friendly fire, 2026-12-19) ---
+ *
+ * Design decision (2026-12-18): friendly fire is allowed; what must not happen is damage nobody
+ * chose. Dropping every Kong-vs-Kong hit was too broad. Autotest coop_friendly_fire 2P measured
+ * it: player 2 faces player 1 at a 30-unit gap and taps B, and player 1 kept 4/4 health while
+ * three pvp_drop records named the punch (src_cs=38 vic_cs=12 a2=0). The only drop while the two
+ * stood together was body contact (src_cs=12 idle, vic_cs=13 walk, a2=0). The hit kind and arg2
+ * are identical for both (kind 5, a2=0), so the source's control state is what tells them apart.
+ *
+ * The per-state flag word in D_80750B50 has no "attacking" bit (dumped from the ROM: 0x26..0x29
+ * all read 0x0000, as do plenty of passive states), and PaaD->unkC8, which every attack start
+ * sets to 0x32, is the shockwave charge timer (code_CEAE0.c:276), not an attack window. So this is
+ * a whitelist of the states the attack inputs enter, each traced in the decomp:
+ *   0x1C  Simian Slam (806D5008: slam sound 0x96, simian_slam level)
+ *   0x24  Primate Punch (action 0x26 -> 806ECA74; Chunky's Z+B, code_E4090.c:1475)
+ *   0x26  ground attack, first hit (B standing, code_E4090.c:1391)
+ *   0x27  ground attack, second hit (806D5834 combo, Lanky's branch)
+ *   0x28  ground attack, final hit (806D5834 / 806D59E4 combo)
+ *   0x29  running attack (B at speed, code_E4090.c:1384; Krusha's B, :1375)
+ *   0x2A  aerial attack (806EB5C8: per-Kong hop, animation 0x43)
+ *   0x2B  rolling attack (code_E4090.c:1458, animation 0x45)
+ *   0x2E  Chimpy Charge (Diddy's Z+B, code_E4090.c:1485)
+ *   0x2F  Krusha's charge (Z+B, code_E4090.c:1365 / :1495)
+ * Left out on purpose: the shockwave (0x2D), whose damage comes from its projectile actor, which
+ * has no interactable bit 0 and so never reaches this filter, and Lanky's Orangstand (0x46),
+ * which is movement. Projectiles (oranges, ammo) are never filtered here, for the same reason. */
+static int ss_pvp_is_attack_state(uint8_t cs) {
+    switch (cs) {
+        case 0x1C: case 0x24: case 0x26: case 0x27: case 0x28:
+        case 0x29: case 0x2A: case 0x2B: case 0x2E: case 0x2F:
+            return 1;
+        default:
+            return 0;
+    }
+}
+
+extern "C" int32_t ss_drop_player_hit(uint8_t* rdram, gpr victim, gpr source, gpr arg2) {
     static int32_t s_drops = 0;
+    static int32_t s_allows = 0;
     if (victim == 0 || source == 0 || victim == source) return 0;
     if (!(MEM_HU(0x5C, victim) & 1) || !(MEM_HU(0x5C, source) & 1)) return 0;
     if (!ss_adv_split(rdram)) return 0;
+    if (ss_pvp_is_attack_state(MEM_BU(0x154, source))) {
+        if (s_allows < 32) {
+            int32_t vp = ss_player_index_of(rdram, victim);
+            s_allows++;
+            ss_push_s("[SS] t=0 m=");  ss_push_i(MEM_W(0x0, (int32_t)0x8076A0A8));
+            ss_push_s(" np=");         ss_push_i(MEM_BU(0x0, (int32_t)0x807FC928));
+            if (vp >= 0) { ss_push_s(" p="); ss_push_i(vp); } else { ss_push_s(" p=*"); }
+            ss_push_s(" ev=pvp_allow src="); ss_push_i(ss_player_index_of(rdram, source));
+            ss_push_s(" n=");          ss_push_i(s_allows);
+            ss_push_s(" src_cs=");     ss_push_i(MEM_BU(0x154, source));
+            ss_push_s(" vic_cs=");     ss_push_i(MEM_BU(0x154, victim));
+            ss_push_c((char)10);
+        }
+        return 0;
+    }
     if (s_drops < 32) {
         int32_t vp = ss_player_index_of(rdram, victim);
         s_drops++;
@@ -311,6 +436,647 @@ extern "C" int32_t ss_drop_player_hit(uint8_t* rdram, gpr victim, gpr source) {
         if (vp >= 0) { ss_push_s(" p="); ss_push_i(vp); } else { ss_push_s(" p=*"); }
         ss_push_s(" ev=pvp_drop src="); ss_push_i(ss_player_index_of(rdram, source));
         ss_push_s(" n=");          ss_push_i(s_drops);
+        /* What kind of contact it was (2026-12-19, autotest coop_friendly_fire): the source's
+         * control state (Actor+0x154) and type (+0x58), the victim's state, and 80679DC4's third
+         * argument. Body contact while idle and a deliberate punch must be told apart here. */
+        ss_push_s(" src_cs=");     ss_push_i(MEM_BU(0x154, source));
+        ss_push_s(" src_type=");   ss_push_i(MEM_W(0x58, source));
+        ss_push_s(" vic_cs=");     ss_push_i(MEM_BU(0x154, victim));
+        ss_push_s(" a2=");         ss_push_i((int32_t)(arg2 & 0xFF));
+        ss_push_c((char)10);
+    }
+    return 1;
+}
+
+/* --- Heap exhaustion probe (us.toml hook on _malloc's NULL return, 0x80611120; 2026-12-19) ---
+ *
+ * Two 4P-only crashes are write faults deep in the draw: Frantic Factory on arrival (8065E634, the
+ * geometry cache in code_61AA0.c, under 80655410 <- 80653B80, the per-view chunk walk) and Japes
+ * cutscene 8 (80715E94, sprites). 1P plays the same routes cleanly (boss_lose_factory 1P passed
+ * through map 26; boss_lose_caves 1P passed). _malloc (0x80610FE8) best-fits arena 0
+ * (806111F8); on failure it evicts geometry (8061116C -> 8065EA44, which shrinks the cache budget
+ * D_807F9064 by a quarter) and retries, and once nothing more can be evicted it returns NULL at
+ * L_80611120. A write through that NULL is, in the recompiled engine, a write outside RDRAM: an
+ * access violation like both crash logs show. Four views keep the union of four visible chunk sets
+ * loaded, and the display list is sized n * 12000 Gfx twice over, so 4P has much less headroom.
+ * This logs every NULL return with the request size ($s0) and arena 0's free list at that moment
+ * (D_807F0990 = arena 0's free-list head; block +4 size, +8 next), so the hypothesis is decided by
+ * a record rather than by inference. Capped at 32 records per session. */
+extern "C" void ss_malloc_fail(uint8_t* rdram, gpr size) {
+    static int32_t s_fails = 0;
+    uint32_t total = 0, largest = 0;
+    int32_t blocks = 0;
+    gpr b = (gpr)(int32_t)MEM_W(0x0, (int32_t)0x807F0990);
+    s_fails++;
+    if (s_fails > 32) return;
+    while (b != 0 && blocks < 4096) {
+        uint32_t sz = (uint32_t)MEM_W(0x4, b);
+        total += sz;
+        if (sz > largest) largest = sz;
+        blocks++;
+        b = (gpr)(int32_t)MEM_W(0x8, b);
+    }
+    ss_push_s("[SS] t=0 m=");  ss_push_i(MEM_W(0x0, (int32_t)0x8076A0A8));
+    ss_push_s(" np=");         ss_push_i(MEM_BU(0x0, (int32_t)0x807FC928));
+    ss_push_s(" p=* ev=malloc_fail n="); ss_push_i(s_fails);
+    ss_push_s(" size=");       ss_push_i((int32_t)size);
+    ss_push_s(" free=");       ss_push_i((int32_t)total);
+    ss_push_s(" largest=");    ss_push_i((int32_t)largest);
+    ss_push_s(" blocks=");     ss_push_i(blocks);
+    ss_push_s(" geo_budget="); ss_push_i(MEM_W(0x0, (int32_t)0x807F9064));
+    ss_push_s(" dlcap=");      ss_push_i(MEM_W(0x0, (int32_t)0x8076A058));
+    ss_push_c((char)10);
+}
+
+/* Full-screen dialogue vs per-view buffers (2026-12-19).
+ *
+ * Symptom: 4P only, at the moment a full-screen cutscene hands back to the split.
+ * cs_sweep_japes 4P crashed twice in func_global_asm_80715E94+0xE81 (the sprite draw), writing
+ * through a garbage pointer (rdx 0x15DEBDAF, then 0x10003666), within 10 ticks of cutscene 8
+ * ending and before the split was restored. boss_lose_caves 4P hung twice at the same moment
+ * (Troff 'n' Scoff arrival cutscene ends, `dialogfs on=0 restored=1` is the last record): the
+ * game thread sat in osRecvMesg inside func_global_asm_80610268, waiting for graphics task 0x4D2
+ * that never completed.
+ *
+ * Cause. Full-screen dialogue (patches_ui.c, ss_fs_*) sets D_80750AB4 = 1 around the viewport
+ * loop so that only view 0 is drawn. But two allocators size per-view buffers by that byte:
+ *   - sprite creation, func_global_asm_80714D08 (code_119370.c:335): unk0[i].unk0/unk4 =
+ *     malloc(0x200) for i < AB4, then unk20 = AB4;
+ *   - prop creation, func_global_asm_806368F0 (code_36880.c:1683): unk14/unk18 = malloc(AB4 << 6).
+ * A sprite spawned DURING the viewport loop (sparkles, shadows: things the draw itself spawns)
+ * therefore gets one view's buffers. The sprite update (80715270) resets the view counter unk21
+ * to 0 each frame and the draw (80715E94, 0x80715FEC) uses unk0[unk21][frame] and increments it
+ * per view. Once the split is back, views 2..4 read unk0[1..3], which were never allocated: the
+ * draw fills that "buffer" (the crash) and emits gSPDisplayList to it (0x80716014, the hang:
+ * the RSP walks garbage and the task never signals).
+ *
+ * Fix. The patch tells the host the true view count while it holds AB4 at 1
+ * (recomp_ss_set_fs_views, 0 otherwise); us.toml hooks after each of the four AB4 loads in those
+ * two allocators replace the loaded value with max(loaded, true count). The draw loop still sees
+ * 1. Over-allocating is harmless: with one view drawn, unk21 only ever reaches 1. Outside
+ * full-screen the count is 0 and every load passes through unchanged, so Kong Battle and single
+ * player are untouched. A second hook in the sprite draw (ss_sprite_view_guard) skips any view a
+ * sprite has no buffer for rather than writing through garbage, and logs it.
+ *
+ * Rejected: hooking the viewport loop's own bound (8062BF24, 0x8062BFBC/0x8062C160) and leaving
+ * AB4 at N. Every other in-loop reader would then see N during full-screen: the (AB4 >= 2) flag
+ * passed to 8062D620 (code_2F550.c:833), the AB4 == 1 paths in 80636FFC, 8062133C and
+ * patches_matrix.c, and the per-view loops in 8063B4C0/8065C240/code_42630. Full-screen dialogue
+ * as it stands was verified by the user, so changing what those see is a larger risk than the two
+ * allocators. */
+static uint8_t s_ss_fs_views = 0;
+extern "C" void recomp_ss_set_fs_views(uint8_t* rdram, recomp_context* ctx) {
+    s_ss_fs_views = (uint8_t)_arg<0, uint32_t>(rdram, ctx);
+}
+
+/* site: 0 sprite, 1 prop. Returns the count the allocator should use. */
+extern "C" gpr ss_fs_alloc_views(uint8_t* rdram, int32_t site, gpr loaded) {
+    static int32_t s_n = 0;
+    if (s_ss_fs_views <= (uint8_t)loaded) {
+        return loaded;
+    }
+    s_n++;
+    if (s_n <= 32) {
+        ss_push_s("[SS] t=0 m=");  ss_push_i(MEM_W(0x0, (int32_t)0x8076A0A8));
+        ss_push_s(" np=");         ss_push_i(MEM_BU(0x0, (int32_t)0x807FC928));
+        ss_push_s(" p=* ev=fs_alloc n="); ss_push_i(s_n);
+        ss_push_s(" site=");       ss_push_s(site == 0 ? "sprite" : "prop");
+        ss_push_s(" ab4=");        ss_push_i((int32_t)loaded);
+        ss_push_s(" views=");      ss_push_i((int32_t)s_ss_fs_views);
+        ss_push_c((char)10);
+    }
+    return (gpr)s_ss_fs_views;
+}
+
+/* Sound player spin probe (2026-12-19).
+ *
+ * Symptom: boss_lose_caves 4P hung three runs out of three, about 20 ticks after the Crystal Caves
+ * intro cutscene ends (map 72, t=1221 in the third). The all-threads hang record shows every
+ * renderer thread idle and the game thread in osRecvMesg (80610268, waiting for graphics task
+ * 0x4D2), while the AUDIO thread is running, not waiting: func_global_asm_80735DBC+0x334 (host),
+ * which disassembles to the head of _n_handleEvent's do-while (L_80735DE4), called from the event
+ * pump 80735CF4 under n_alAudioFrame. The runtime runs one N64 thread at a time, so an audio
+ * thread that never yields starves the scheduler and the frame's "task done" never arrives.
+ *
+ * Two loops can spin there: the handler walking state->node.next until a state with flag 01 (a
+ * circular chain never ends), and the pump looping while the next event's delta is 0. These
+ * counters tell them apart. Past a bound no legitimate frame reaches (a chain cannot be longer
+ * than the state pool; a pump call handles one frame's due events), they log the evidence once
+ * and break out, so the run continues instead of hanging:
+ *   ev=snd_spin kind=chain ...  the handler (state chain, alloc/free list heads and lengths)
+ *   ev=snd_spin kind=pump  ...  the pump (event type, delta)
+ * State layout (0x48 bytes): node.next +0, node.prev +4, sound +8, bytes +0x40..+0x44 hold the
+ * state/flags (80736FB8 tests +0x43 & 4). Lists: alloc head D_807563C0, tail D_807563C4 (walked by
+ * prev), free D_807563C8. */
+static int32_t s_snd_chain_iter = 0;
+static int32_t s_snd_pump_iter = 0;
+static int32_t s_snd_chain_bails = 0;
+static int32_t s_snd_pump_bails = 0;
+
+static int32_t ss_snd_list_len(uint8_t* rdram, gpr head, int32_t link_off) {
+    int32_t n = 0;
+    while (head != 0 && n < 1000) {
+        head = (gpr)(int32_t)MEM_W(link_off, head);
+        n++;
+    }
+    return n;  /* 1000 = did not end: circular */
+}
+
+/* Each hook logs ev=snd_probe once when it first runs, so a quiet log proves no spin rather than an
+ * unwired hook (CLAUDE.md rule 4). */
+static void ss_snd_armed(uint8_t* rdram, const char* which) {
+    ss_push_s("[SS] t=0 m=");  ss_push_i(MEM_W(0x0, (int32_t)0x8076A0A8));
+    ss_push_s(" p=* ev=snd_probe armed="); ss_push_s(which);
+    ss_push_c((char)10);
+}
+
+extern "C" void ss_snd_chain_enter(uint8_t* rdram) {
+    static bool s_armed = false;
+    if (!s_armed) { s_armed = true; ss_snd_armed(rdram, "chain"); }
+    s_snd_chain_iter = 0;
+}
+
+/* At L_80735DE4's body, state just loaded. Returns 1 to leave the handler. */
+extern "C" int32_t ss_snd_chain_step(uint8_t* rdram, gpr event, gpr state) {
+    if (++s_snd_chain_iter <= 512) {
+        return 0;
+    }
+    s_snd_chain_bails++;
+    if (s_snd_chain_bails <= 4 || (s_snd_chain_bails % 1000) == 0) {
+        gpr st = state;
+        int32_t k;
+        ss_push_s("[SS] t=0 m=");  ss_push_i(MEM_W(0x0, (int32_t)0x8076A0A8));
+        ss_push_s(" np=");         ss_push_i(MEM_BU(0x0, (int32_t)0x807FC928));
+        ss_push_s(" p=* ev=snd_spin kind=chain n="); ss_push_i(s_snd_chain_bails);
+        ss_push_s(" evt=");        ss_push_i(MEM_HU(0x0, event));
+        ss_push_s(" playing=");    ss_push_i(MEM_H(0x0, (int32_t)0x807563D0));
+        ss_push_s(" alloc_len=");  ss_push_i(ss_snd_list_len(rdram, (gpr)(int32_t)MEM_W(0x0, (int32_t)0x807563C0), 0));
+        ss_push_s(" tail_len=");   ss_push_i(ss_snd_list_len(rdram, (gpr)(int32_t)MEM_W(0x0, (int32_t)0x807563C4), 4));
+        ss_push_s(" free_len=");   ss_push_i(ss_snd_list_len(rdram, (gpr)(int32_t)MEM_W(0x0, (int32_t)0x807563C8), 0));
+        ss_push_s(" chain=");
+        for (k = 0; k < 8 && st != 0; k++) {
+            ss_push_i((int32_t)(st & 0xFFFFFF));
+            ss_push_c(':');
+            ss_push_i(MEM_BU(0x42, st)); ss_push_c('/');
+            ss_push_i(MEM_BU(0x43, st)); ss_push_c('/');
+            ss_push_i(MEM_BU(0x44, st)); ss_push_c(',');
+            st = (gpr)(int32_t)MEM_W(0x0, st);
+        }
+        ss_push_c((char)10);
+    }
+    return 1;
+}
+
+extern "C" void ss_snd_pump_enter(uint8_t* rdram) {
+    static bool s_armed = false;
+    if (!s_armed) { s_armed = true; ss_snd_armed(rdram, "pump"); }
+    s_snd_pump_iter = 0;
+}
+
+/* The sound player's event items (2026-12-19). patches_heap.c registers a static patch buffer of
+ * SS_SND_EVENTS items before it calls func_global_asm_80735AA0, and the us.toml hook at 0x80735B48
+ * (the store of the event allocation's result) hands that buffer out instead of the heap block:
+ * the audio heap has no room for 0x100 x 0x1C bytes, and the first build that asked for them
+ * crashed at boot in alEvtqNew on the NULL alHeapDBAlloc returned. */
+static gpr s_snd_events = 0;
+static int32_t s_snd_events_n = 0;
+extern "C" void recomp_ss_set_snd_events(uint8_t* rdram, recomp_context* ctx) {
+    s_snd_events = (gpr)(int32_t)(uint32_t)ctx->r4;
+    s_snd_events_n = (int32_t)ctx->r5;
+}
+
+extern "C" gpr ss_snd_events_buf(uint8_t* rdram, gpr heap_block, int32_t count) {
+    if (s_snd_events == 0 || count <= 0 || count > s_snd_events_n) {
+        return heap_block;
+    }
+    ss_push_s("[SS] t=0 m=0 np=0 p=* ev=snd_events count="); ss_push_i(count);
+    ss_push_s(" heap_block=");  ss_push_i((int32_t)(heap_block & 0xFFFFFF));
+    ss_push_s(" buf=");         ss_push_i((int32_t)(s_snd_events & 0xFFFFFF));
+    ss_push_c((char)10);
+    return s_snd_events;
+}
+
+/* Re-arm (2026-12-19, after the probe above caught it: kind=pump evt=65535 delta=0, i.e. the queue
+ * ran EMPTY - alEvtqNextEvent's type -1 - after an overflow dropped the frame tick). At the pump's
+ * loop head (L_80735D08), an event of type -1 is turned into the tick (0x20), which the pump's own
+ * first branch re-posts with frameTime: the invariant libultra relies on (one tick always queued)
+ * is restored and the player runs on. The queue itself is now 0x100 items (patches_heap.c), so
+ * this should be rare; ev=snd_rearm says when it happens. */
+extern "C" void ss_snd_rearm(uint8_t* rdram, gpr sndp) {
+    static int32_t s_n = 0;
+    if (MEM_H(0x28, sndp) != -1) {
+        return;
+    }
+    MEM_H(0x28, sndp) = 0x20;
+    s_n++;
+    if (s_n <= 8 || (s_n % 1000) == 0) {
+        ss_push_s("[SS] t=0 m=");  ss_push_i(MEM_W(0x0, (int32_t)0x8076A0A8));
+        ss_push_s(" np=");         ss_push_i(MEM_BU(0x0, (int32_t)0x807FC928));
+        ss_push_s(" p=* ev=snd_rearm n="); ss_push_i(s_n);
+        ss_push_s(" playing=");    ss_push_i(MEM_H(0x0, (int32_t)0x807563D0));
+        ss_push_s(" alloc_len=");  ss_push_i(ss_snd_list_len(rdram, (gpr)(int32_t)MEM_W(0x0, (int32_t)0x807563C0), 0));
+        ss_push_s(" free_len=");   ss_push_i(ss_snd_list_len(rdram, (gpr)(int32_t)MEM_W(0x0, (int32_t)0x807563C8), 0));
+        ss_push_c((char)10);
+    }
+}
+
+/* In 80735CF4 before it reloads the next delta (0x80735D78). Returns 1 to force the loop out. */
+extern "C" int32_t ss_snd_pump_step(uint8_t* rdram, gpr sndp) {
+    if (++s_snd_pump_iter <= 4096) {
+        return 0;
+    }
+    s_snd_pump_bails++;
+    if (s_snd_pump_bails <= 4 || (s_snd_pump_bails % 1000) == 0) {
+        ss_push_s("[SS] t=0 m=");  ss_push_i(MEM_W(0x0, (int32_t)0x8076A0A8));
+        ss_push_s(" np=");         ss_push_i(MEM_BU(0x0, (int32_t)0x807FC928));
+        ss_push_s(" p=* ev=snd_spin kind=pump n="); ss_push_i(s_snd_pump_bails);
+        ss_push_s(" evt=");        ss_push_i(MEM_HU(0x28, sndp));
+        ss_push_s(" state=");      ss_push_i((int32_t)((gpr)(int32_t)MEM_W(0x2C, sndp) & 0xFFFFFF));
+        ss_push_s(" delta=");      ss_push_i(MEM_W(0x4C, sndp));
+        ss_push_s(" playing=");    ss_push_i(MEM_H(0x0, (int32_t)0x807563D0));
+        ss_push_s(" alloc_len=");  ss_push_i(ss_snd_list_len(rdram, (gpr)(int32_t)MEM_W(0x0, (int32_t)0x807563C0), 0));
+        ss_push_s(" free_len=");   ss_push_i(ss_snd_list_len(rdram, (gpr)(int32_t)MEM_W(0x0, (int32_t)0x807563C8), 0));
+        ss_push_c((char)10);
+    }
+    return 1;
+}
+
+/* Co-op beetle races (2026-12-19). The user asked for races to run as 4P splitscreen.
+ *
+ * The beetle race init, func_race_8002E2C8 (race/code_7BD0.c:891), is already multiplayer-aware:
+ * it spawns one racer tracker per player (unk28 = player index) and sizes the racer table by
+ * cc_number_of_players. What it does NOT do with 2+ players is spawn the AI beetle
+ * (`if (cc_number_of_players == 1)`, tested at 0x8002E328), and only adds the beetle's slot to the
+ * racer count for one player (`if (numRacers == 1) numRacers++`, 0x8002E304). Without the beetle a
+ * beetle race cannot end: its own actor, func_race_80024690 (race/code_0.c), drives the whole
+ * result - the poses, the result cutscene, the banana flag, and the exit (805FF544) or Try Again
+ * (806ACC00). So in co-op the beetle is spawned too, with N + 1 racers.
+ *
+ * The end rule, func_race_8002D524, sorts the racers each frame, counts every one that has
+ * finished (tracker +0x45, or +0x34 == 2 with lap +0x37 past the lap count RaaD +0x24) and ends
+ * the race once that count reaches racers - 1 (L_8002D6E8). (An earlier note said "on the same
+ * frame"; the asm counts already-finished racers too.) 1P vanilla is therefore "the first to the
+ * bottom ends it". With N + 1 racers the same rule would run until all but one had finished, so
+ * in co-op the race ends at the FIRST finisher, which is the 1P rule generalised: the team wins if
+ * a Kong is first and the team has the coins (the coin counter D_80750AC4 is already one shared
+ * total; the decider func_race_80024634 reads the beetle's position unk36 != 0, the flag, and
+ * that counter). Controller state 3 goes straight to 4 on both beetle maps (0x8002D8A8-0x8002D8C8),
+ * so the no-AI soft-lock (state 6) never applies here; state 4 freezes every human racer by its
+ * player index (0x8002D970-0x8002D9F8).
+ *
+ * Gated on a beetle race map with cc_number_of_players >= 2: vanilla single player is untouched,
+ * and Kong Battle has no races. Logs ev=race_init once per race and ev=race_end when it forces the
+ * end. */
+static int ss_race_is_beetle(uint8_t* rdram) {
+    int32_t m = MEM_W(0x0, (int32_t)0x8076A0A8);  /* current_map */
+    return (m == 0x0E) || (m == 0x52);            /* MAP_AZTEC_BEETLE_RACE, MAP_CAVES_BEETLE_RACE */
+}
+
+/* At L_8002E310: $s4 = numRacers as vanilla computed it. */
+extern "C" gpr ss_race_racers(uint8_t* rdram, gpr racers) {
+    uint8_t np = MEM_BU(0x0, (int32_t)0x807FC928);
+    if (np < 2 || !ss_race_is_beetle(rdram)) {
+        return racers;
+    }
+    ss_push_s("[SS] t=0 m=");  ss_push_i(MEM_W(0x0, (int32_t)0x8076A0A8));
+    ss_push_s(" np=");         ss_push_i(np);
+    ss_push_s(" p=* ev=race_init racers="); ss_push_i(np + 1);
+    ss_push_s(" vanilla=");    ss_push_i((int32_t)racers);
+    ss_push_s(" ai=1");
+    ss_push_c((char)10);
+    return (gpr)(np + 1);
+}
+
+/* At 0x8002E328: $t7 = cc_number_of_players, compared with 1 to decide whether to spawn the
+ * beetle. Returns the value to compare: 1 in co-op on a beetle map, so the beetle is spawned. */
+extern "C" gpr ss_race_ai_test(uint8_t* rdram, gpr np) {
+    if ((uint8_t)np >= 2 && ss_race_is_beetle(rdram)) {
+        return 1;
+    }
+    return np;
+}
+
+/* At L_8002D6E8: $s4 = racers finished, $v0 = racer count. Returns the finished count to use:
+ * the racer count once anyone has finished, in co-op on a beetle map. */
+extern "C" gpr ss_race_end(uint8_t* rdram, gpr finished, gpr racers) {
+    uint8_t np = MEM_BU(0x0, (int32_t)0x807FC928);
+    if (np < 2 || !ss_race_is_beetle(rdram) || (uint8_t)finished == 0
+            || (int32_t)(uint8_t)finished >= (int32_t)racers - 1) {
+        return finished;
+    }
+    ss_push_s("[SS] t=0 m=");  ss_push_i(MEM_W(0x0, (int32_t)0x8076A0A8));
+    ss_push_s(" np=");         ss_push_i(np);
+    ss_push_s(" p=* ev=race_end finished="); ss_push_i((int32_t)(uint8_t)finished);
+    ss_push_s(" racers=");     ss_push_i((int32_t)racers);
+    ss_push_s(" coins=");      ss_push_i(MEM_H(0x0, (int32_t)0x80750AC4));
+    ss_push_c((char)10);
+    return racers;
+}
+
+/* Map-change request probe: us.toml hook at 0x805FF37C, the second instruction of
+ * func_global_asm_805FF378 (the map-change request every exit goes through; $a0 map, $a1 exit
+ * still live). Added 2026-12-19 for boss_lose_castle 4P: the team was sent to the Castle Lobby
+ * (193, exit 1) during cutscene 30 with the loading-zone lockout 0x400 HELD (probe2 lockout=1
+ * pending=1) and without the lockout-exempt lobby zone (loading-zone message 0xB, which logs
+ * ev=lobby_exit) firing - so some caller outside the loading-zone controller asked for it. The
+ * N64 $ra is useless here (a recompiled jal is a C call and never writes ctx->r31), so the line
+ * carries the NATIVE frames (dk64_log_caller_stack, main.cpp), which the .map names, plus the
+ * type (unk58) of the actor ticking when it was asked. 2+ players only, first 24 per session.
+ * Log: ev=mapreq n map exit actor cut stack= DK64Recompiled.exe+0x... */
+extern "C" void dk64_log_caller_stack(int max_frames);
+extern "C" void ss_mapreq_probe(uint8_t* rdram, gpr map, gpr exit) {
+    static int32_t s_n = 0;
+    uint8_t np = MEM_BU(0x0, (int32_t)0x807FC928);
+    gpr actor;
+    if (np < 2 || s_n >= 24) {
+        return;
+    }
+    s_n++;
+    actor = (gpr)(int32_t)MEM_W(0x0, (int32_t)0x807FBB40);  /* gCurrentActorPointer */
+    ss_push_s("[SS] t=0 m=");  ss_push_i(MEM_W(0x0, (int32_t)0x8076A0A8));
+    ss_push_s(" np=");         ss_push_i(np);
+    ss_push_s(" p=* ev=mapreq n="); ss_push_i(s_n);
+    ss_push_s(" map=");        ss_push_i((int32_t)(uint16_t)map);
+    ss_push_s(" exit=");       ss_push_i((int32_t)exit);
+    ss_push_s(" actor=");      ss_push_i(actor != 0 ? (int32_t)MEM_W(0x58, actor) : -1);
+    ss_push_s(" cut=");        ss_push_i(MEM_BU(0x0, (int32_t)0x807444EC));
+    ss_push_s(" stack=");
+    dk64_log_caller_stack(10);
+    ss_push_c((char)10);
+}
+
+/* Prop-script "leave the level" probe: us.toml hook at 0x8063FA5C in the prop-script interpreter
+ * func_global_asm_8063FA48 (code_42630.c:997), before it loads the instruction. ev=mapreq showed
+ * the 4P Castle -> Castle Lobby trip is execution 0x8D (code_42630.c:1392), which calls
+ * func_global_asm_80600044 -> 805FF378(D_80744734[level], 1) with no lockout test. For 0x8D in 2+
+ * players this logs the prop index, the conditions of the script block that is executing (found by
+ * walking Prop_ScriptData->unkA0 for the block whose executions hold `instr`; block layout from
+ * structs.h:1828, 0x50 bytes: count +0, conditions[5] +2, execution_count +0x2A, executions[4]
+ * +0x2C, next +0x4C, 8-byte {s16 op; s16 args[3]}) and every player's position and control state.
+ * First 8 per session. Log: ev=propexit prop cond=op:a0:a1:a2,... then pN=x,y,z,cs. */
+extern "C" void ss_propexit_probe(uint8_t* rdram, gpr instr, gpr script, gpr prop) {
+    static int32_t s_n = 0;
+    uint8_t np = MEM_BU(0x0, (int32_t)0x807FC928);
+    gpr block, arr;
+    int32_t guard = 0;
+    if (np < 2 || s_n >= 8 || (MEM_HU(0x0, instr) & 0x7FFF) != 0x8D) {
+        return;
+    }
+    s_n++;
+    ss_push_s("[SS] t=0 m=");  ss_push_i(MEM_W(0x0, (int32_t)0x8076A0A8));
+    ss_push_s(" np=");         ss_push_i(np);
+    ss_push_s(" p=* ev=propexit n="); ss_push_i(s_n);
+    ss_push_s(" prop=");       ss_push_i((int32_t)(int16_t)prop);
+    ss_push_s(" cut=");        ss_push_i(MEM_BU(0x0, (int32_t)0x807444EC));
+    ss_push_s(" cond=");
+    block = (gpr)(int32_t)MEM_W(0xA0, script);
+    while (block != 0 && guard++ < 64) {
+        uint8_t ec = MEM_BU(0x2A, block);
+        int32_t lo = (int32_t)block + 0x2C, hi = lo + 8 * (ec > 4 ? 4 : ec);
+        if ((int32_t)instr >= lo && (int32_t)instr < hi) {
+            uint8_t cc = MEM_BU(0x0, block);
+            for (uint8_t i = 0; i < cc && i < 5; i++) {
+                gpr c = block + 2 + 8 * i;
+                if (i) ss_push_c(',');
+                ss_push_i(MEM_HU(0x0, c)); ss_push_c(':');
+                ss_push_i(MEM_H(0x2, c));  ss_push_c(':');
+                ss_push_i(MEM_H(0x4, c));  ss_push_c(':');
+                ss_push_i(MEM_H(0x6, c));
+            }
+            break;
+        }
+        block = (gpr)(int32_t)MEM_W(0x4C, block);
+    }
+    arr = (gpr)(int32_t)MEM_W(0x0, (int32_t)0x807FC924);  /* character_change_array */
+    for (uint8_t i = 0; i < np && i < 4 && arr != 0; i++) {
+        gpr pl = (gpr)(int32_t)MEM_W(0x4, arr + 0x2F0 * i);
+        union { uint32_t u; float f; } x, y, z;
+        if (pl == 0) continue;
+        x.u = (uint32_t)MEM_W(0x7C, pl); y.u = (uint32_t)MEM_W(0x80, pl); z.u = (uint32_t)MEM_W(0x84, pl);
+        ss_push_s(" p"); ss_push_i(i); ss_push_c('=');
+        ss_push_i((int32_t)x.f); ss_push_c(','); ss_push_i((int32_t)y.f); ss_push_c(',');
+        ss_push_i((int32_t)z.f); ss_push_c(','); ss_push_i(MEM_BU(0x154, pl));
+    }
+    ss_push_c((char)10);
+    /* The whole script, once: one line per block, conditions then executions. */
+    if (s_n == 1) {
+        int32_t bi = 0;
+        block = (gpr)(int32_t)MEM_W(0xA0, script);
+        guard = 0;
+        while (block != 0 && guard++ < 64) {
+            uint8_t cc = MEM_BU(0x0, block), ec = MEM_BU(0x2A, block);
+            ss_push_s("[SS] t=0 m=");  ss_push_i(MEM_W(0x0, (int32_t)0x8076A0A8));
+            ss_push_s(" np=");         ss_push_i(np);
+            ss_push_s(" p=* ev=propscript prop="); ss_push_i((int32_t)(int16_t)prop);
+            ss_push_s(" block=");      ss_push_i(bi++);
+            ss_push_s(" if=");
+            for (uint8_t i = 0; i < cc && i < 5; i++) {
+                gpr c = block + 2 + 8 * i;
+                if (i) ss_push_c(',');
+                ss_push_i(MEM_HU(0x0, c)); ss_push_c(':'); ss_push_i(MEM_H(0x2, c)); ss_push_c(':');
+                ss_push_i(MEM_H(0x4, c));  ss_push_c(':'); ss_push_i(MEM_H(0x6, c));
+            }
+            ss_push_s(" do=");
+            for (uint8_t i = 0; i < ec && i < 4; i++) {
+                gpr c = block + 0x2C + 8 * i;
+                if (i) ss_push_c(',');
+                ss_push_i(MEM_HU(0x0, c)); ss_push_c(':'); ss_push_i(MEM_H(0x2, c)); ss_push_c(':');
+                ss_push_i(MEM_H(0x4, c));  ss_push_c(':'); ss_push_i(MEM_H(0x6, c));
+            }
+            ss_push_c((char)10);
+            block = (gpr)(int32_t)MEM_W(0x4C, block);
+        }
+    }
+}
+
+/* The AI beetle's bump (func_race_80024690, race/code_0.c: `if (aaD && a178->unk34 < 3 &&
+ * D_807FBD70 == 4) setAction(0x33, beetle, 0)`) knocks back player 0 whoever it touched. In co-op
+ * the player it collided with is D_807FBD6C (the colliding actor, as code_BA790.c:76 reads it);
+ * this returns that player's index for the call at 0x800248FC, or the vanilla 0 if it is not a
+ * player. ev=race_bump logs the first remaps. */
+extern "C" gpr ss_race_bump_player(uint8_t* rdram, gpr player) {
+    static int32_t s_n = 0;
+    uint8_t np = MEM_BU(0x0, (int32_t)0x807FC928);
+    gpr hit, arr;
+    uint8_t i;
+    if (np < 2 || !ss_race_is_beetle(rdram)) {
+        return player;
+    }
+    hit = (gpr)(int32_t)MEM_W(0x0, (int32_t)0x807FBD6C);
+    arr = (gpr)(int32_t)MEM_W(0x0, (int32_t)0x807FC924);  /* character_change_array */
+    if (hit == 0 || arr == 0) {
+        return player;
+    }
+    for (i = 0; i < np && i < 4; i++) {
+        if ((gpr)(int32_t)MEM_W(0x4, arr + (gpr)i * 0x2F0) == hit) {
+            if (++s_n <= 16) {
+                ss_push_s("[SS] t=0 m=");  ss_push_i(MEM_W(0x0, (int32_t)0x8076A0A8));
+                ss_push_s(" np=");         ss_push_i(np);
+                ss_push_s(" p=");          ss_push_i(i);
+                ss_push_s(" ev=race_bump n="); ss_push_i(s_n);
+                ss_push_c((char)10);
+            }
+            return (gpr)i;
+        }
+    }
+    return player;
+}
+
+/* --- Co-op minecart rides (2026-12-20) -------------------------------------------------------
+ *
+ * The Jungle Japes ride (map 6) already spawns one cart PER PLAYER: the per-player spawn hook
+ * func_global_asm_806C8984 calls func_global_asm_806C7B50(ACTOR_MINECART, 0, gCurrentPlayer) for every
+ * player of the map load (code_CC800.c:387). But the 0 is the cart's rider INDEX (aaD->unk8,
+ * code_CC800.c:66), which the cart's boarding passes to setAction(0x45, cart, unk8)
+ * (minecart/code_0.c, func_minecart_8002430C case 0) - so every cart put player 1 in it. And the
+ * ride itself, func_minecart_80024890 -> 8002430C / 800253C0 / 80024768, reads player 1 throughout:
+ * character_change_array->playerPointer->PaaD for the camera it attaches (0x80024314), the junction
+ * choice from extra_player_info_pointer->unk1FC applied only if gPlayerPointer is the rider
+ * (0x80025C78, 0x80025CCC), the headlight from extra_player_info_pointer->unk1F0 (0x8002476C).
+ *
+ * ss_minecart_begin/end bracket each cart's tick (us.toml hooks at 0x80024898 and 0x80024904, its
+ * single exit). Begin first fixes the rider index: aaD->unk4, the player the cart was spawned at,
+ * is right for every cart, so the index is looked up from it and written to aaD->unk8 (ev=cart_rider)
+ * before the cart's case 0 boards it. Not at the spawn: a hook on the unk8 store (0x806C7B98) found
+ * character_change_array[i].playerPointer still NULL for the player being spawned (2P probe,
+ * 2026-12-20: pp0=0 on player 1's call, pp1=0 on player 2's), and with both carts boarding index 0
+ * player 2 was never put in a cart - its vehicle stayed NULL and func_minecart_80027E04 crashed
+ * reading vehicle->unkB8. Then the tick runs under ss_as_player1_begin(rider, 1|4|32):
+ * gPlayerPointer and the player context become the rider's - flag 32 because the cart ticks in
+ * ACTOR context, where the player context is whoever ticked last. NOT flag 16 (character_change_array
+ * rebased to the rider): the cart boards with setAction(0x45, cart, unk8), which indexes the array,
+ * so under the rebase index 1 landed on player 3's record and player 2 still never boarded (2P,
+ * 2026-12-20, cart_rider p=1 but rider_cs 30). The one character_change_array[0] read that matters,
+ * the PaaD whose camera the ride attaches (0x80024338 `lw $t7, 0x4($t6)` -> 0x80024348), is
+ * redirected to the cart's own player instead (ss_minecart_paad_player, hook at 0x8002433C). Japes
+ * only for now: Fungi's and Castle's carts are setup-placed, one per map. */
+#define SS_MAP_JAPES_MINECART 6
+extern "C" void ss_as_player1_begin(uint8_t* rdram, int32_t p, uint32_t flags);
+extern "C" void ss_as_player1_end(uint8_t* rdram);
+
+extern "C" void ss_minecart_begin(uint8_t* rdram) {
+    gpr actor = (gpr)(int32_t)MEM_W(0x0, (int32_t)0x807FBB40);  /* gCurrentActorPointer: the cart */
+    int32_t rider = -1;
+    if (actor != 0 && MEM_W(0x0, (int32_t)0x8076A0A8) == SS_MAP_JAPES_MINECART) {
+        gpr aad = (gpr)(int32_t)MEM_W(0x174, actor);
+        static int32_t s_n = 0;
+        if (aad != 0 && ss_adv_split(rdram)) {
+            gpr pl0 = (gpr)(int32_t)MEM_W(0x4, aad);
+            gpr arr = (gpr)(int32_t)MEM_W(0x0, (int32_t)0x807FC924);
+            int32_t n = MEM_BU(0x0, (int32_t)0x807FC928);
+            for (int32_t i = 0; i < n && i < 4 && arr != 0 && pl0 != 0; i++) {
+                if ((gpr)(int32_t)MEM_W(0x4, arr + (gpr)i * 0x2F0) == pl0) {
+                    if (MEM_BU(0x8, aad) != (uint8_t)i) {
+                        MEM_B(0x8, aad) = (int8_t)i;
+                        ss_push_s("[SS] t=0 m=");  ss_push_i(SS_MAP_JAPES_MINECART);
+                        ss_push_s(" np=");         ss_push_i(n);
+                        ss_push_s(" p=");          ss_push_i(i);
+                        ss_push_s(" ev=cart_rider cart_cs="); ss_push_i(MEM_BU(0x154, actor));
+                        ss_push_c((char)10);
+                    }
+                    break;
+                }
+            }
+        }
+        if (aad != 0) {
+            rider = MEM_BU(0x8, aad);
+            /* Probe: the first ticks of the ride, every cart - its rider, state, and where the
+             * rider stands relative to it (boarding needs < 20 units, minecart/code_0.c case 0). */
+            if (s_n < 24 && MEM_BU(0x0, (int32_t)0x807FC928) >= 2) {
+                gpr pl = (gpr)(int32_t)MEM_W(0x4, aad);
+                union { uint32_t u; float f; } ax, az, px, pz;
+                s_n++;
+                ax.u = (uint32_t)MEM_W(0x7C, actor); az.u = (uint32_t)MEM_W(0x84, actor);
+                px.u = pl ? (uint32_t)MEM_W(0x7C, pl) : 0; pz.u = pl ? (uint32_t)MEM_W(0x84, pl) : 0;
+                ss_push_s("[SS] t=0 m=");  ss_push_i(SS_MAP_JAPES_MINECART);
+                ss_push_s(" np=");         ss_push_i(MEM_BU(0x0, (int32_t)0x807FC928));
+                ss_push_s(" p=");          ss_push_i(rider);
+                ss_push_s(" ev=cart_tick n="); ss_push_i(s_n);
+                ss_push_s(" cart=");       ss_push_i((int32_t)actor);
+                ss_push_s(" cs=");         ss_push_i(MEM_BU(0x154, actor));
+                ss_push_s(" unk4=");       ss_push_i((int32_t)pl);
+                ss_push_s(" cart_xz=");    ss_push_i((int32_t)ax.f); ss_push_c(','); ss_push_i((int32_t)az.f);
+                ss_push_s(" rider_xz=");   ss_push_i((int32_t)px.f); ss_push_c(','); ss_push_i((int32_t)pz.f);
+                ss_push_s(" rider_cs=");   ss_push_i(pl ? MEM_BU(0x154, pl) : -1);
+                ss_push_c((char)10);
+            }
+        }
+    }
+    ss_as_player1_begin(rdram, rider, 1u | 4u | 32u);
+}
+
+/* func_minecart_8002430C at 0x8002433C: $t7 holds character_change_array[0].playerPointer, whose
+ * PaaD (0x174) the ride takes for its camera. In Adventure co-op on the Japes ride it becomes the
+ * cart's own player, aaD->unk4. */
+extern "C" gpr ss_minecart_paad_player(uint8_t* rdram, gpr vanilla) {
+    gpr actor, aad, pl;
+    if (!ss_adv_split(rdram) || MEM_W(0x0, (int32_t)0x8076A0A8) != SS_MAP_JAPES_MINECART) {
+        return vanilla;
+    }
+    actor = (gpr)(int32_t)MEM_W(0x0, (int32_t)0x807FBB40);
+    aad = actor != 0 ? (gpr)(int32_t)MEM_W(0x174, actor) : 0;
+    pl = aad != 0 ? (gpr)(int32_t)MEM_W(0x4, aad) : 0;
+    return pl != 0 ? pl : vanilla;
+}
+
+/* The end of the ride is everyone's. Squawks at the end of the track (func_global_asm_806C4414,
+ * done/code_C8C10.c:99, the END branch) stops character_change_array[0]'s cart (vehicle->unk168 = 0)
+ * and poses player index 0 (setAction(0x46, NULL, 0)), then judges the team's coins. In co-op the
+ * other carts rode on: 2P, 2026-12-20, player 1's cart halted at x=3647 while player 2's carried on
+ * into the loading zone past the end (8068AD7C message 5 -> 805FF628, Japes exit 14) and took the
+ * team out before Squawks could judge. us.toml hook at 0x806C455C, right after that setAction
+ * returns and only on the END branch: every other player's cart is stopped and posed the same way.
+ * Player 1's cart is still stopped by the vanilla store at 0x806C45F0. Log: ev=cart_end. */
+extern "C" void ss_minecart_end_all(uint8_t* rdram) {
+    gpr arr = (gpr)(int32_t)MEM_W(0x0, (int32_t)0x807FC924);
+    int32_t n = MEM_BU(0x0, (int32_t)0x807FC928);
+    if (!ss_adv_split(rdram) || arr == 0) {
+        return;
+    }
+    for (int32_t i = 1; i < n && i < 4; i++) {
+        gpr e = arr + (gpr)i * 0x2F0;
+        gpr pl = (gpr)(int32_t)MEM_W(0x4, e);
+        gpr paad = pl != 0 ? (gpr)(int32_t)MEM_W(0x174, pl) : 0;
+        gpr veh = paad != 0 ? (gpr)(int32_t)MEM_W(0x88, paad) : 0;
+        int32_t posed;
+        if (MEM_BU(0x0, e) == 0 || pl == 0) {
+            continue;
+        }
+        if (veh != 0) {
+            MEM_H(0x168, veh) = 0;
+        }
+        posed = ss_set_action_null(rdram, e, 0x46);
+        ss_push_s("[SS] t=0 m=");  ss_push_i(MEM_W(0x0, (int32_t)0x8076A0A8));
+        ss_push_s(" np=");         ss_push_i(n);
+        ss_push_s(" p=");          ss_push_i(i);
+        ss_push_s(" ev=cart_end stopped="); ss_push_i(veh != 0);
+        ss_push_s(" posed=");      ss_push_i(posed);
+        ss_push_s(" coins=");      ss_push_i(MEM_H(0x0, (int32_t)0x80750AC4));
+        ss_push_c((char)10);
+    }
+}
+
+extern "C" void ss_minecart_end(uint8_t* rdram) {
+    ss_as_player1_end(rdram);
+}
+
+/* Sprite draw (80715E94) at 0x80715FE8: returns 1 when this view has no buffer (unk21 >= unk20),
+ * in which case the hook takes the function's own early-out (b L_80716EE0, v0 = dl). */
+extern "C" int32_t ss_sprite_view_guard(uint8_t* rdram, gpr sprite) {
+    static int32_t s_n = 0;
+    uint8_t views = MEM_BU(0x20, sprite);
+    uint8_t idx = MEM_BU(0x21, sprite);
+    if (idx < views) {
+        return 0;
+    }
+    s_n++;
+    if (s_n <= 32) {
+        ss_push_s("[SS] t=0 m=");  ss_push_i(MEM_W(0x0, (int32_t)0x8076A0A8));
+        ss_push_s(" np=");         ss_push_i(MEM_BU(0x0, (int32_t)0x807FC928));
+        ss_push_s(" p=* ev=sprite_view_skip n="); ss_push_i(s_n);
+        ss_push_s(" idx=");        ss_push_i(idx);
+        ss_push_s(" views=");      ss_push_i(views);
+        ss_push_s(" ab4=");        ss_push_i(MEM_BU(0x0, (int32_t)0x80750AB4));
         ss_push_c((char)10);
     }
     return 1;

@@ -119,6 +119,7 @@ std::unique_ptr<ultramodern::renderer::RendererContext> create_pacing_render_con
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #include <Windows.h>
+#include <TlHelp32.h>
 #include <timeapi.h>
 #include "SDL_syswm.h"
 #define APP_ICON_B 1
@@ -746,6 +747,9 @@ extern "C" void recomp_splitscreen_leave(uint8_t* rdram, recomp_context* ctx);
 extern "C" void recomp_splitscreen_left_pending(uint8_t* rdram, recomp_context* ctx);
 extern "C" void recomp_splitscreen_take_left_slot(uint8_t* rdram, recomp_context* ctx);
 extern "C" void recomp_splitscreen_clear_left(uint8_t* rdram, recomp_context* ctx);
+// Full-screen dialogue tells the host the true view count (recomp_api.cpp, ss_fs_alloc_views).
+extern "C" void recomp_ss_set_fs_views(uint8_t* rdram, recomp_context* ctx);
+extern "C" void recomp_ss_set_snd_events(uint8_t* rdram, recomp_context* ctx);
 
 #define REGISTER_FUNC(name) recomp::overlays::register_base_export(#name, name)
 
@@ -829,6 +833,42 @@ static void dk64_crash_write(size_t n) {
     }
 }
 
+/* Appends the CALLER's native frames to the telemetry line being built, as
+ * " DK64Recompiled.exe+0x<rva>" per frame inside the exe (2026-12-19). Recompiled N64 functions are
+ * ordinary native functions in the exe, so the .map names them, which tells a probe WHICH N64
+ * function called the hooked one - something no N64-side probe can: a recompiled `jal` is a C call
+ * and never writes $ra into ctx. Written for the map-change probe (ss_mapreq_probe,
+ * recomp_api.cpp). Light on stack on purpose (the game thread calls it): no module-name lookup,
+ * just the exe's base and image size from its own headers. Resolve the frames offline against
+ * build-cmake/DK64Recompiled.map (ss_crash.py's load_map/resolve). */
+extern "C" void dk64_log_caller_stack(int max_frames) {
+    void* frames[16];
+    const char* base = (const char*)GetModuleHandleW(nullptr);
+    const IMAGE_DOS_HEADER* dos = (const IMAGE_DOS_HEADER*)base;
+    const IMAGE_NT_HEADERS* nt = (const IMAGE_NT_HEADERS*)(base + dos->e_lfanew);
+    unsigned long long size = nt->OptionalHeader.SizeOfImage;
+    char hex[20];
+    if (max_frames > 16) {
+        max_frames = 16;
+    }
+    /* Skip this function and the probe that called it. */
+    USHORT count = RtlCaptureStackBackTrace(2, (DWORD)max_frames, frames, nullptr);
+    for (USHORT i = 0; i < count; i++) {
+        unsigned long long off = (unsigned long long)((const char*)frames[i] - base);
+        if ((const char*)frames[i] < base || off >= size) {
+            continue;
+        }
+        const char* s = " DK64Recompiled.exe+0x";
+        while (*s) {
+            recompinput::dbg_log_putc(*s++);
+        }
+        size_t n = dk64_crash_hex(hex, off);
+        for (size_t j = 0; j < n; j++) {
+            recompinput::dbg_log_putc(hex[j]);
+        }
+    }
+}
+
 static LONG CALLBACK dk64_crash_veh(PEXCEPTION_POINTERS ep) {
     if (ep->ExceptionRecord->ExceptionCode != EXCEPTION_ACCESS_VIOLATION) {
         return EXCEPTION_CONTINUE_SEARCH;
@@ -875,7 +915,139 @@ static LONG CALLBACK dk64_crash_veh(PEXCEPTION_POINTERS ep) {
         dk64_crash_write(n);
     }
     FlushFileBuffers(dk64_crash_file);
+    /* Drain the telemetry ring too (2026-12-19). The logger thread empties it every 100 ms, so a
+     * record pushed in the crashing frame was lost: the first 4P Frantic Factory crash with the
+     * _malloc NULL probe (us.toml, 0x80611120) logged nothing, although the fault was a write to
+     * NULL+0x14 through _malloc's result in 8065E634 (0x8065E6A8). Try-lock only: a fault inside
+     * the logger's own stdio must not deadlock here. */
+    recompinput::dbg_flush_try();
     return EXCEPTION_CONTINUE_SEARCH;
+}
+
+/* A hang leaves no fault to record, so the autotest watchdog (src/game/autotest.cpp) calls this
+ * with the game thread before ending a HANG run (2026-12-19). boss_lose_caves 4P hung twice in
+ * Troff 'n' Scoff the moment the arrival cutscene's full-screen handed back to four views, and the
+ * log alone could not say where the thread was stuck. The thread is suspended, its stack unwound
+ * from its own context through the x64 unwind tables (a frame without one is treated as a leaf:
+ * return address at [rsp]), and written in the crash-log format under a "HANG thread=" header,
+ * which ss_crash.py symbolises like an access violation. Runs on the watchdog thread, never on the
+ * stuck one; a bad stack read is caught rather than taking the process down early. */
+/* Captures one thread's frames while it is suspended: raw addresses only. Naming them
+ * (GetModuleHandleEx) can take the loader lock, which the suspended thread might hold, so that
+ * happens after it is resumed. Returns the frame count, or -1 if the thread could not be read. */
+static int dk64_hang_capture(HANDLE h, DWORD64* frames, int max_frames, DWORD64* rsp_out) {
+    CONTEXT c;
+    int count = 0;
+    ZeroMemory(&c, sizeof(c));
+    c.ContextFlags = CONTEXT_FULL;
+    if (SuspendThread(h) == (DWORD)-1) {
+        return -1;
+    }
+    if (!GetThreadContext(h, &c)) {
+        ResumeThread(h);
+        return -1;
+    }
+    *rsp_out = c.Rsp;
+    __try {
+        while (count < max_frames && c.Rip != 0) {
+            DWORD64 image_base = 0;
+            PRUNTIME_FUNCTION fe;
+            frames[count++] = c.Rip;
+            fe = RtlLookupFunctionEntry(c.Rip, &image_base, nullptr);
+            if (fe == nullptr) {
+                c.Rip = *(DWORD64*)c.Rsp;
+                c.Rsp += 8;
+            } else {
+                PVOID handler_data = nullptr;
+                DWORD64 establisher = 0;
+                RtlVirtualUnwind(UNW_FLAG_NHANDLER, image_base, c.Rip, fe, &c, &handler_data, &establisher, nullptr);
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        /* an unreadable frame ends the walk; what was captured stands */
+    }
+    ResumeThread(h);
+    return count;
+}
+
+static void dk64_hang_write(DWORD tid, const char* role, const DWORD64* frames, int count, DWORD64 rsp) {
+    size_t n = 0;
+    n += dk64_crash_str(dk64_crash_buf + n, "HANG thread=0x");
+    n += dk64_crash_hex(dk64_crash_buf + n, tid);
+    n += dk64_crash_str(dk64_crash_buf + n, " ");
+    n += dk64_crash_str(dk64_crash_buf + n, role);
+    n += dk64_crash_str(dk64_crash_buf + n, " at ");
+    if (count > 0) {
+        n += dk64_crash_where(dk64_crash_buf + n, (const void*)frames[0]);
+    } else {
+        n += dk64_crash_str(dk64_crash_buf + n, "?");
+    }
+    n += dk64_crash_str(dk64_crash_buf + n, "\r\n  rsp=0x");
+    n += dk64_crash_hex(dk64_crash_buf + n, rsp);
+    n += dk64_crash_str(dk64_crash_buf + n, "\r\n");
+    dk64_crash_write(n);
+    for (int i = 0; i < count; i++) {
+        n = 0;
+        n += dk64_crash_str(dk64_crash_buf + n, "  #");
+        n += dk64_crash_hex(dk64_crash_buf + n, (unsigned long long)i);
+        n += dk64_crash_str(dk64_crash_buf + n, " ");
+        n += dk64_crash_where(dk64_crash_buf + n, (const void*)frames[i]);
+        n += dk64_crash_str(dk64_crash_buf + n, "\r\n");
+        dk64_crash_write(n);
+    }
+}
+
+/* A hang leaves no fault to record, so the autotest watchdog (src/game/autotest.cpp) calls this
+ * before ending a HANG run (2026-12-19). boss_lose_caves 4P hung twice in Troff 'n' Scoff the
+ * moment the arrival cutscene's full-screen handed back to four views, and the log alone could
+ * not say where. The game thread comes first (role "game"); its first capture showed it parked in
+ * osRecvMesg under 80610268(0x4D2), waiting for the frame's graphics task to complete. So every
+ * other thread of the process follows (role "other"): the renderer's threads are where a task
+ * that never completes is stuck. Each thread is suspended only while its stack is captured (x64
+ * unwind tables; a frame without one is treated as a leaf, return address at [rsp]), and written
+ * in the crash-log format under "HANG thread=" headers, which ss_crash.py symbolises. */
+void dk64_crash_record_hang(void* game_thread) {
+    static DWORD64 frames[40];
+    DWORD64 rsp = 0;
+    DWORD game_tid = 0;
+    int count;
+    if (dk64_crash_file == INVALID_HANDLE_VALUE) {
+        return;
+    }
+    if (game_thread != nullptr) {
+        game_tid = GetThreadId((HANDLE)game_thread);
+        count = dk64_hang_capture((HANDLE)game_thread, frames, 40, &rsp);
+        if (count >= 0) {
+            dk64_hang_write(game_tid, "game", frames, count, rsp);
+        }
+    }
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+    if (snap != INVALID_HANDLE_VALUE) {
+        THREADENTRY32 te;
+        te.dwSize = sizeof(te);
+        const DWORD pid = GetCurrentProcessId();
+        const DWORD self = GetCurrentThreadId();
+        if (Thread32First(snap, &te)) {
+            do {
+                if (te.th32OwnerProcessID != pid || te.th32ThreadID == self || te.th32ThreadID == game_tid) {
+                    continue;
+                }
+                HANDLE h = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION,
+                    FALSE, te.th32ThreadID);
+                if (h == nullptr) {
+                    continue;
+                }
+                count = dk64_hang_capture(h, frames, 24, &rsp);
+                CloseHandle(h);
+                if (count >= 0) {
+                    dk64_hang_write(te.th32ThreadID, "other", frames, count, rsp);
+                }
+                te.dwSize = sizeof(te);
+            } while (Thread32Next(snap, &te));
+        }
+        CloseHandle(snap);
+    }
+    FlushFileBuffers(dk64_crash_file);
 }
 
 static void dk64_crash_recorder_install() {
@@ -1065,6 +1237,8 @@ int main(int argc, char** argv) {
     REGISTER_FUNC(recomp_splitscreen_left_pending);
     REGISTER_FUNC(recomp_splitscreen_take_left_slot);
     REGISTER_FUNC(recomp_splitscreen_clear_left);
+    REGISTER_FUNC(recomp_ss_set_fs_views);
+    REGISTER_FUNC(recomp_ss_set_snd_events);
     REGISTER_FUNC(recomp_get_ui_bounds);
     REGISTER_FUNC(recomp_get_ui_pillar);
     REGISTER_FUNC(recomp_get_gyro_deltas);

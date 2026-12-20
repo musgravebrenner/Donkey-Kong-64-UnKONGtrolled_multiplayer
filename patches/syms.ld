@@ -78,3 +78,5 @@ osStartThread_recomp = 0x8F000150;
 recomp_run_ui_callbacks = 0x8F000154;
 recomp_splitscreen_leave = 0x8F000158;
 recomp_get_gyro_deltas_for_player = 0x8F00015C;
+recomp_ss_set_fs_views = 0x8F000160;
+recomp_ss_set_snd_events = 0x8F000164;

@@ -96,6 +96,7 @@ typedef struct {
 static s32 sc_coop_smoke(u32 f);
 static s32 sc_coop_warp(u32 f);
 static s32 sc_coop_arrival_health(u32 f);
+static s32 sc_coop_friendly_fire(u32 f);
 static s32 sc_coop_bananaport(u32 f);
 static s32 sc_coop_bananaport_stacked(u32 f);
 static s32 sc_coop_bananaport_shared(u32 f);
@@ -111,11 +112,35 @@ static s32 sc_arena_win(u32 f);
 static s32 sc_bonus_lose(u32 f);
 static s32 sc_bonus_win(u32 f);
 static s32 sc_bonus_retry(u32 f);
+static s32 sc_boss_lose_aztec(u32 f);
+static s32 sc_race_lose_aztec(u32 f);
+static s32 sc_race_lose_caves(u32 f);
+static s32 sc_race_retry_aztec(u32 f);
+static s32 sc_cart_lose_japes(u32 f);
+static s32 sc_boss_lose_factory(u32 f);
+static s32 sc_boss_lose_galleon(u32 f);
+static s32 sc_boss_lose_fungi(u32 f);
+static s32 sc_boss_lose_caves(u32 f);
+static s32 sc_boss_lose_castle(u32 f);
+static s32 sc_arena_lose_kritter_karnage(u32 f);
+static s32 sc_arena_lose_arena_ambush(u32 f);
+static s32 sc_arena_lose_more_kritter_karnage(u32 f);
+static s32 sc_arena_lose_forest_fracas(u32 f);
+static s32 sc_arena_lose_bish_bash_brawl(u32 f);
+static s32 sc_arena_lose_kamikaze_kremlings(u32 f);
+static s32 sc_arena_lose_plinth_panic(u32 f);
+static s32 sc_arena_lose_pinnacle_palaver(u32 f);
+static s32 sc_arena_lose_shockwave_showdown(u32 f);
+static s32 sc_bonus_lose_snoop(u32 f);
+static s32 sc_bonus_lose_stash(u32 f);
+static s32 sc_bonus_lose_salvage(u32 f);
+static s32 sc_bonus_lose_sortie(u32 f);
 
 /* The runner parses these rows (tools/ss_autotest.py list_scenarios): one per line, this shape. */
 static const AtScenario s_scenarios[] = {
     { "coop_smoke", sc_coop_smoke, "boot into Adventure co-op: every player spawns as a distinct Kong, and each pad moves only its own Kong" },
     { "coop_warp", sc_coop_warp, "transition DK Isles -> Jungle Japes: everyone arrives together, then coop_smoke's checks again on Japes" },
+    { "coop_friendly_fire", sc_coop_friendly_fire, "player 2 stands facing player 1: standing there does no harm, but player 2's punch (B) costs player 1 health" },
     { "coop_arrival_health", sc_coop_arrival_health, "every player has full health after arriving on DK Isles (player 1 lost a segment in 2P, 2026-12-13)" },
     { "coop_bananaport", sc_coop_bananaport, "each player in turn crouches on the DK Isles bananaport next to the arrival point: that player, and only that player, warps to the partner pad" },
     { "coop_bananaport_stacked", sc_coop_bananaport_stacked, "coop_bananaport, but each player stays on the arrival pad while the next one warps (players waiting for each other)" },
@@ -132,6 +157,29 @@ static const AtScenario s_scenarios[] = {
     { "bonus_lose", sc_bonus_lose, "Mad Maze Maul (easy) from a Japes barrel: everyone in as their own Kong; falls knock out until the last, whose fall fails the game: the Try Again prompt goes full-screen and the last player's B takes everyone back to Japes" },
     { "bonus_win", sc_bonus_win, "bonus_lose, but the last player in wins the game: everyone leaves together" },
     { "bonus_retry", sc_bonus_retry, "bonus_lose, but the last player answers Try Again with A: the game restarts with everyone back in, nobody knocked out or frozen, split as before" },
+    { "boss_lose_aztec", sc_boss_lose_aztec, "boss_lose on Dogadon (Aztec) as Diddy, reached through that level's Troff 'n' Scoff" },
+    { "boss_lose_factory", sc_boss_lose_factory, "boss_lose on Mad Jack (Factory) as Tiny, reached through that level's Troff 'n' Scoff" },
+    { "boss_lose_galleon", sc_boss_lose_galleon, "boss_lose on Pufftoss (Galleon) as Lanky, reached through that level's Troff 'n' Scoff" },
+    { "boss_lose_fungi", sc_boss_lose_fungi, "boss_lose on Dogadon (Fungi) as Chunky, reached through that level's Troff 'n' Scoff" },
+    { "boss_lose_caves", sc_boss_lose_caves, "boss_lose on Army Dillo (Caves) as DK, reached through that level's Troff 'n' Scoff" },
+    { "boss_lose_castle", sc_boss_lose_castle, "boss_lose on King Kut Out (Castle) as Lanky, reached through that level's Troff 'n' Scoff" },
+    { "arena_lose_kritter_karnage", sc_arena_lose_kritter_karnage, "arena_lose on Kritter Karnage, entered from a Japes barrel" },
+    { "arena_lose_arena_ambush", sc_arena_lose_arena_ambush, "arena_lose on Arena Ambush, entered from a Japes barrel" },
+    { "arena_lose_more_kritter_karnage", sc_arena_lose_more_kritter_karnage, "arena_lose on More Kritter Karnage, entered from a Japes barrel" },
+    { "arena_lose_forest_fracas", sc_arena_lose_forest_fracas, "arena_lose on Forest Fracas, entered from a Japes barrel" },
+    { "arena_lose_bish_bash_brawl", sc_arena_lose_bish_bash_brawl, "arena_lose on Bish Bash Brawl, entered from a Japes barrel" },
+    { "arena_lose_kamikaze_kremlings", sc_arena_lose_kamikaze_kremlings, "arena_lose on Kamikaze Kremlings, entered from a Japes barrel" },
+    { "arena_lose_plinth_panic", sc_arena_lose_plinth_panic, "arena_lose on Plinth Panic, entered from a Japes barrel" },
+    { "arena_lose_pinnacle_palaver", sc_arena_lose_pinnacle_palaver, "arena_lose on Pinnacle Palaver, entered from a Japes barrel" },
+    { "arena_lose_shockwave_showdown", sc_arena_lose_shockwave_showdown, "arena_lose on Shockwave Showdown, entered from a Japes barrel" },
+    { "bonus_lose_snoop", sc_bonus_lose_snoop, "bonus_lose on Stealthy Snoop (very easy), entered from a Japes barrel" },
+    { "bonus_lose_stash", sc_bonus_lose_stash, "bonus_lose on Stash Snatch (easy), entered from a Japes barrel" },
+    { "bonus_lose_salvage", sc_bonus_lose_salvage, "bonus_lose on Splish-Splash Salvage (easy), entered from a Japes barrel" },
+    { "bonus_lose_sortie", sc_bonus_lose_sortie, "bonus_lose on Speedy Swing Sortie (easy), entered from a Japes barrel" },
+    { "race_lose_aztec", sc_race_lose_aztec, "Aztec beetle race from Aztec: everyone in, split, as Tiny, with the AI beetle; nobody races, so the beetle wins; Try Again goes full-screen and B takes everyone back to Aztec as their own Kongs" },
+    { "race_lose_caves", sc_race_lose_caves, "race_lose_aztec on the Crystal Caves beetle race, as Lanky, back to Crystal Caves" },
+    { "race_retry_aztec", sc_race_retry_aztec, "race_lose_aztec, but Try Again is answered with A: the race restarts with everyone back in, still as Tiny, split" },
+    { "cart_lose_japes", sc_cart_lose_japes, "the Jungle Japes minecart ride from Japes: everyone in, split, as Diddy, one cart each; nobody steers, so the ride ends short of 50 coins; Try Again goes full-screen and B takes everyone out as their own Kongs" },
 };
 #define AT_SCENARIO_COUNT ((s32)(sizeof(s_scenarios) / sizeof(s_scenarios[0])))
 
@@ -540,6 +588,100 @@ static s32 sc_coop_arrival_health(u32 f) {
         /* Proof the read means something: a player always has at least one melon. */
         at_check(i, "health_readable", D_global_asm_807FC950[i].melons >= 1, D_global_asm_807FC950[i].melons, 1);
         at_check(i, "full_health_on_arrival", hp == full, hp, full);
+    }
+    return 1;
+}
+
+/* ---- scenario: coop_friendly_fire --------------------------------------- */
+/* The user's rule (2026-12-18): friendly fire is allowed - a punch, an orange, any attack a player
+ * chooses still hurts the others - but nobody may lose health to contact nobody chose. The second
+ * half is ss_drop_player_hit (recomp_api.cpp, 80679DC4 entry hook), added when Kongs spawned
+ * stacked cost player 1 a segment (coop_arrival_health). It drops EVERY Kong-on-Kong hit, so this
+ * checks whether that swallows a deliberate punch too: player 2 is placed FF_GAP units from player
+ * 1, facing them; FF_IDLE ticks of standing there must cost nothing; then player 2 taps B and
+ * player 1 must lose health within FF_HIT_LIMIT ticks. Placement is setup (the stick is
+ * camera-relative); "attacker_attacked" proves the press was taken. */
+#define FF_GAP 30.0f             /* units between the Kongs: inside a punch's reach */
+#define FF_IDLE 45               /* ticks standing face to face before the punch */
+#define FF_HIT_LIMIT 60          /* ticks from the press for the hurt to land */
+extern s16 func_global_asm_80665DE0(f32 arg0, f32 arg1, f32 arg2, f32 arg3);
+static void at_place(Actor *a, f32 x, f32 y, f32 z); /* defined with the bananaport scenarios */
+
+static s32 s_ff_step;
+static u32 s_ff_t;
+static s32 s_ff_hp0;
+static s32 s_ff_cs0;
+static s32 s_ff_attacked;
+
+static s32 sc_coop_friendly_fire(u32 f) {
+    Actor *v = at_player(0);
+    Actor *a = at_player(1);
+    if (s_players < 2) {
+        at_prefix(-1);
+        recomp_printf(" what=note single_player=1 nothing_to_test=1\n");
+        return 1;
+    }
+    if (v == NULL || a == NULL) {
+        at_check(-1, "players_present", 0, (v != NULL) + (a != NULL), 2);
+        return 1;
+    }
+    if (f == 0) {
+        s_ff_step = 0;
+        s_ff_t = 0;
+    }
+    at_pads_neutral();
+    s_ff_t++;
+    switch (s_ff_step) {
+        case 0:
+            /* Face to face on open ground at player 1's arrival point. */
+            at_place(a, v->x_position + FF_GAP, v->y_position + 8.0f, v->z_position);
+            a->y_rotation = func_global_asm_80665DE0(v->x_position, v->z_position, a->x_position, a->z_position);
+            a->unkEE = a->y_rotation;
+            s_ff_step = 1;
+            s_ff_t = 0;
+            return 0;
+        case 1:
+            if (s_ff_t == 10) {
+                s_ff_hp0 = D_global_asm_807FC950[0].health;
+            }
+            if (s_ff_t < FF_IDLE) {
+                return 0;
+            }
+            at_check(0, "no_harm_standing_together", D_global_asm_807FC950[0].health == s_ff_hp0,
+                     D_global_asm_807FC950[0].health, s_ff_hp0);
+            /* Re-aim: idling may have turned the Kong. */
+            a->y_rotation = func_global_asm_80665DE0(v->x_position, v->z_position, a->x_position, a->z_position);
+            a->unkEE = a->y_rotation;
+            s_ff_hp0 = D_global_asm_807FC950[0].health;
+            s_ff_cs0 = a->control_state;
+            s_ff_attacked = 0;
+            at_prefix(1);
+            recomp_printf(" what=note punch gap=%d hp=%d cs=%d\n",
+                          at_isqrt(at_planar_dist2(v->x_position, v->z_position, a->x_position, a->z_position)),
+                          (int)s_ff_hp0, (int)s_ff_cs0);
+            s_ff_step = 2;
+            s_ff_t = 0;
+            return 0;
+        case 2:
+            if (s_ff_t <= 3) {
+                at_pad(1, B_BUTTON, 0, 0);
+            }
+            if (a->control_state != s_ff_cs0 && !s_ff_attacked) {
+                s_ff_attacked = a->control_state;
+                at_prefix(1);
+                recomp_printf(" what=note attack_state=%d t=%d\n", (int)a->control_state, (int)s_ff_t);
+            }
+            if (D_global_asm_807FC950[0].health < s_ff_hp0) {
+                at_check(1, "attacker_attacked", s_ff_attacked != 0, s_ff_attacked, 1);
+                at_check(0, "punch_hurts", 1, (s32)s_ff_t, FF_HIT_LIMIT);
+                return 1;
+            }
+            if (s_ff_t > FF_HIT_LIMIT) {
+                at_check(1, "attacker_attacked", s_ff_attacked != 0, s_ff_attacked, 1);
+                at_check(0, "punch_hurts", 0, D_global_asm_807FC950[0].health, s_ff_hp0);
+                return 1;
+            }
+            return 0;
     }
     return 1;
 }
@@ -1473,6 +1615,7 @@ static u32 s_cs_wait_text;
 static s32 s_cs_nudger;
 static s32 s_cs_fs_seen;
 static s32 s_cs_forced;
+static u32 s_cs_bubble_t;      /* ticks a text bubble has outlived its cutscene */
 static s32 s_cs_played, s_cs_skipped, s_cs_timed_ok, s_cs_timed_n, s_cs_left_map, s_cs_fs_ok;
 static s32 s_cs_ratio_sum;       /* sum of measured*100/expected over timed cutscenes */
 
@@ -1655,8 +1798,32 @@ static s32 sc_cs_sweep_body(u32 f, s32 map) {
                 }
                 return 0;
             }
+            /* A cutscene can leave its text up after it ends, and full-screen is right while text is
+             * up. Japes 18 in 2P (2026-12-19) was still full-screen 10 ticks after its end (and ran
+             * 475 ticks against 377): the bubble is closed here from the LAST player's pad, which
+             * also exercises any-player text, and the split is checked once it is gone. */
+            if (at_find_actor(ACTOR_TEXT_BUBBLE) != NULL) {
+                if (s_cs_bubble_t == 0) {
+                    at_prefix(-1);
+                    recomp_printf(" what=note cs=%d bubble_after_cutscene=1\n", (int)s_cs_n);
+                }
+                s_cs_bubble_t++;
+                if ((s_cs_bubble_t % 20) < 3) {
+                    at_pad(s_players - 1, B_BUTTON, 0, 0);
+                }
+                if (s_cs_bubble_t > CS_WATCHDOG) {
+                    at_check(-1, "bubble_after_cutscene_closes", 0, (s32)s_cs_bubble_t, CS_WATCHDOG);
+                    return 1;
+                }
+                s_cs_t = 0;
+                return 0;
+            }
             if (s_cs_t < 10) {
                 return 0;
+            }
+            if (s_cs_bubble_t != 0) {
+                at_check(-1, "bubble_after_cutscene_closes", 1, (s32)s_cs_bubble_t, CS_WATCHDOG);
+                s_cs_bubble_t = 0;
             }
             if (s_players >= 2) {
                 s32 eng = recomp_ss_autotest_state(AT_FS_ACTIVE);
@@ -1929,13 +2096,23 @@ static s32 sc_cs_text_any_player(u32 f) {
 extern s32 func_global_asm_806C9974(u8 playerIndex, s8 arg1);
 extern void func_global_asm_806A5DF0(s16 actor, f32 x, f32 y, f32 z, s16 yaw, u8 launch, s16 flag, s32 arg7);
 
-enum { CH_VIA_BARREL = 0, CH_VIA_BOSS_DOOR = 1 };
+/* CH_VIA_LEVEL (2026-12-19): a plain transition from the row's level, the way a race's own entrance
+ * goes in; a race's exits are table-driven (805FF544, D_807447A0: race map -> level and exit). */
+enum { CH_VIA_BARREL = 0, CH_VIA_BOSS_DOOR = 1, CH_VIA_LEVEL = 2 };
 enum { CH_END_LOSE = 0, CH_END_WIN_BONUS = 1, CH_END_WIN_ARENA = 2, CH_END_WIN_BOSS = 3 };
 /* How a player is put out. A hit only works where health can change: the bonus games all carry
  * map bit 0x800, which makes 806C9974 ignore it (code_CC800.c:711; measured on Mad Maze Maul,
  * health stayed 4). Those are lost by falling - the controller's own test is y < 0
  * (bonus/code_0.c:356-370) - so the player is dropped below the floor, as a fall off the maze. */
-enum { CH_KILL_HIT = 0, CH_KILL_FALL = 1 };
+/* CH_KILL_TIMER (2026-12-19): a game nobody can die in (Splish-Splash Salvage: underwater, a fall
+ * does nothing, cs 0x4F) is lost only on its timer, so there are no knock-outs to test and the
+ * ending is the timer running out: the controller's timer actor (unk11C) put in state 5, which
+ * func_bonus_80024158 case 0 turns into 800265C0(1, 0x16), a loss (bonus/code_0.c:369-375). */
+/* CH_KILL_RACE (2026-12-19): a race, which nobody dies in either. Losing is doing nothing: the AI
+ * beetle reaches the bottom first, the race ends (ev=race_end in co-op) and the beetle's own actor
+ * puts up Try Again (func_race_80024690 case 5 -> 806ACC00(1)). That takes as long as the race, so
+ * the wait for the prompt is CH_RACE_LIMIT, not CH_EXIT_LIMIT. */
+enum { CH_KILL_HIT = 0, CH_KILL_FALL = 1, CH_KILL_TIMER = 2, CH_KILL_RACE = 3 };
 
 typedef struct {
     s32 map;
@@ -1955,6 +2132,9 @@ typedef struct {
                            * state 0x73 - code_EFDC0.c:1210-1232, 806D1F28, 806ACC00), which waits
                            * for A (restart) or B (back to the level) in single player too: the
                            * first bonus_lose runs, 1P and 4P, sat on it for the full 1800 ticks */
+    s32 level;            /* the level the run starts in (0 = Jungle Japes). A boss is reached through
+                           * THAT level's Troff 'n' Scoff: the boss Kong is captured from the level
+                           * index there (D_global_asm_807446F0, splitscreen_main.c s_boss_kong) */
 } AtChallenge;
 
 enum { CH_PROMPT_NONE = 0, CH_PROMPT_QUIT = 1, CH_PROMPT_RETRY = 2 };
@@ -1967,7 +2147,14 @@ enum { CH_PROMPT_NONE = 0, CH_PROMPT_QUIT = 1, CH_PROMPT_RETRY = 2 };
 #define CH_KO_LIMIT 900          /* ticks from the hit to the knock-out (death animation) */
 #define CH_FROZEN_PUSH 30        /* ticks of full stick on a knocked-out player's pad */
 #define CH_FROZEN_MAX 12         /* units it may still move (sliding) */
+/* ...on top of how far it moves with NO input in the CH_FROZEN_PUSH ticks before the push
+ * (s_ch_drift). King Kut Out drops every Kong into water at the spawn the knock-out respawns them
+ * to: frozen swimmers drifted 38 and 31 units with nothing pressed (boss_lose_castle 4P,
+ * 2026-12-19, cs 0x4F, z still climbing after the push ended), and the fixed 12-unit limit failed
+ * a freeze that worked. The control window comes first because the drift decays as the Kong
+ * settles. A Kong that is NOT frozen covers far more than its drift under 30 ticks of full stick. */
 #define CH_EXIT_LIMIT 1800       /* ticks from the decisive moment to the map change */
+#define CH_RACE_LIMIT 12000      /* ticks from the start of a race to its Try Again prompt */
 
 static const AtChallenge *s_ch;
 static s32 s_ch_step;
@@ -1975,7 +2162,9 @@ static u32 s_ch_t;
 static u32 s_ch_streak;
 static s32 s_ch_victim;
 static s32 s_ch_expect_mask;
+static s32 s_ch_ko_seen;         /* hostile rows: every knock-out seen in steps 3-5 */
 static f32 s_ch_x, s_ch_z;
+static s32 s_ch_drift;           /* units the knocked-out Kong moved with no input (step 5) */
 static Actor *s_ch_prop;         /* key / crown being collected */
 
 static void at_ch_kill(s32 p) {
@@ -1985,6 +2174,32 @@ static void at_ch_kill(s32 p) {
     } else {
         func_global_asm_806C9974((u8)p, -0x40);
     }
+}
+
+/* A hit-kill only empties the health: the death itself starts on the next hurt (the 0x36 path,
+ * 806EEAF8). Where nothing hits the player, they stand at 0 health for good. Measured 2026-12-19:
+ * boss_lose_factory 1P stood idle (cs 0x0C, hp 0) on Mad Jack's platform for 1800 ticks, and in
+ * batch 5 (4P) the Dogadon rows did the same in cs 0x77. If the player is still standing
+ * CH_KILL_NUDGE ticks after the kill, the game's own instant death is queued: action 0x3F ->
+ * 806EF830 (code_EFDC0.c), which sets cs 0x39. Its handler 806D7878 calls 80712830 at progress
+ * 2, as the 0x36 handler does, so the co-op knock-out under test is the same one. */
+#define CH_KILL_NUDGE 150
+extern u8 setAction(s16 actionIndex, Actor *actor, u8 playerIndex);
+static void at_ch_nudge(s32 p) {
+    Actor *a = at_player(p);
+    if (s_ch->kill != CH_KILL_HIT || a == NULL || s_ch_t != CH_KILL_NUDGE) {
+        return;
+    }
+    if (D_global_asm_807FC950[p].health > 0) {
+        return;
+    }
+    switch (a->control_state) {
+        case 0x36: case 0x39: case 0x3A: case 0x71: case 0x73: case 0x74:
+            return;     /* already dying (806EF830's own exclusion list) */
+    }
+    at_prefix(p);
+    recomp_printf(" what=note nudge_instant_death=1 cs=%d\n", (int)a->control_state);
+    setAction(0x3F, NULL, (u8)p);
 }
 
 static s32 at_ko_mask(void) {
@@ -2057,6 +2272,25 @@ static s32 at_ch_finish(void) {
     }
     switch (s_ch->end) {
         case CH_END_LOSE:
+            if (s_ch->kill == CH_KILL_RACE) {
+                at_prefix(last);
+                recomp_printf(" what=note lose_race=1 (nobody races; the beetle wins)\n");
+                return 1;
+            }
+            if (s_ch->kill == CH_KILL_TIMER) {
+                Actor *c = at_find_actor(ACTOR_MINIGAME_CONTROLLER);
+                if (c == NULL) {
+                    at_check(-1, "controller_found", 0, 0, 1);
+                    return -1;
+                }
+                if (c->control_state != 0 || *(u16 *)c->unk178 < 2 || c->unk11C == NULL) {
+                    return 0;
+                }
+                at_prefix(last);
+                recomp_printf(" what=note lose_timer timer_state=%d\n", (int)c->unk11C->control_state);
+                c->unk11C->control_state = 5;
+                return 1;
+            }
             at_prefix(last);
             recomp_printf(" what=note kill_last=1\n");
             at_ch_kill(last);
@@ -2135,7 +2369,7 @@ static s32 sc_challenge(u32 f, const AtChallenge *ch) {
         s_ch_prop = NULL;
         at_ch_next(0);
         at_check(-1, "on_dk_isles", current_map == MAP_DK_ISLES_OVERWORLD, current_map, MAP_DK_ISLES_OVERWORLD);
-        func_global_asm_805FF378(MAP_JAPES, 0);
+        func_global_asm_805FF378((Maps)(ch->level != 0 ? ch->level : MAP_JAPES), 0);
         return 0;
     }
     at_pads_neutral();
@@ -2154,14 +2388,41 @@ static s32 sc_challenge(u32 f, const AtChallenge *ch) {
             }
         }
     }
+    /* Hostile rows: the arena's own enemies knock players out too, so every player can be out
+     * before the scenario reaches the last one, and the game then ends the arena, which is correct.
+     * Batch 5 (2026-12-19, 4P) failed 7 of 9 arenas on no_exit_while_others_in that way: each log
+     * shows three knock-outs (enemies plus the scenario) and then the last player's death (last=1)
+     * before the map changed. What must hold is that the arena ended only once all were out, so
+     * every knock-out seen during the knock-out steps is remembered (ss_out is cleared by the map
+     * change itself, so it cannot be read afterwards). The LAST Kong to die is never marked out:
+     * that death runs the ordinary ending instead (Arena Ambush 4P, 2026-12-19: mask 11 of 15, with
+     * player 2 the last one killed). So exactly one player may be missing from the mask. */
+    if (ch->hostile && s_ch_step >= 3 && s_ch_step <= 5) {
+        s32 all = (1 << s_players) - 1;
+        s32 missing;
+        s_ch_ko_seen |= at_ko_mask();
+        missing = all & ~s_ch_ko_seen;
+        if ((s32)current_map != ch->map) {
+            s32 ok = (missing != 0) && ((missing & (missing - 1)) == 0);
+            at_check(-1, "all_out_then_ended", ok, s_ch_ko_seen, all);
+            if (!ok) {
+                return 1;
+            }
+            at_ch_next(8);
+            return 0;
+        }
+    }
     switch (s_ch_step) {
         case 0:
-            r = at_ch_arrive(MAP_JAPES);
+            r = at_ch_arrive(ch->level != 0 ? ch->level : MAP_JAPES);
             if (r < 0) return 1;
             if (r > 0) {
                 if (ch->via == CH_VIA_BOSS_DOOR) {
                     func_global_asm_805FF9AC(MAP_TROFF_N_SCOFF, 0, 0, 2);
                     at_ch_next(1);
+                } else if (ch->via == CH_VIA_LEVEL) {
+                    func_global_asm_805FF378((Maps)ch->map, 0);
+                    at_ch_next(2);
                 } else {
                     func_global_asm_805FF9AC((Maps)ch->map, 0, 0, 3);
                     at_ch_next(2);
@@ -2192,7 +2453,12 @@ static s32 sc_challenge(u32 f, const AtChallenge *ch) {
             }
             for (i = 0; i < s_players; i++) {
                 s32 k = current_character_index[i];
-                if (ch->boss_kong >= 0) {
+                if (ch->boss_kong >= 0 && s_players == 1) {
+                    /* Single player is vanilla: the Kong is whoever walked in, and the test warps
+                     * past the boss door's Kong check, so there is nothing of ours to verify. */
+                    at_prefix(i);
+                    recomp_printf(" what=note kong=%d boss_kong=%d (1P: not checked)\n", (int)k, (int)ch->boss_kong);
+                } else if (ch->boss_kong >= 0) {
                     at_check(i, "challenge_kong_is_boss_kong", k == ch->boss_kong, k, ch->boss_kong);
                 } else if (i > 0) {
                     at_check(i, "challenge_kong_distinct", k != current_character_index[0], k, current_character_index[0]);
@@ -2201,7 +2467,8 @@ static s32 sc_challenge(u32 f, const AtChallenge *ch) {
             at_check(-1, "nobody_out_at_start", at_ko_mask() == 0 && at_any_frozen() == 0, at_ko_mask(), at_any_frozen());
             s_ch_victim = 0;
             s_ch_expect_mask = 0;
-            at_ch_next(s_players >= 2 ? 3 : 6);
+            s_ch_ko_seen = 0;
+            at_ch_next((s_players >= 2 && ch->kill != CH_KILL_TIMER && ch->kill != CH_KILL_RACE) ? 3 : 6);
             return 0;
         case 3: {
             /* Knock out player s_ch_victim. */
@@ -2240,6 +2507,8 @@ static s32 sc_challenge(u32 f, const AtChallenge *ch) {
                 Actor *me = at_player(s_ch_victim);
                 at_check(s_ch_victim, "knocked_out", 0, (me != NULL) ? me->control_state : -1, CH_KO_LIMIT);
                 return 1;
+            } else {
+                at_ch_nudge(s_ch_victim);
             }
             return 0;
         }
@@ -2247,11 +2516,20 @@ static s32 sc_challenge(u32 f, const AtChallenge *ch) {
             /* Knocked out: frozen (their pad does nothing), the rest still in, still here. */
             Actor *me = at_player(s_ch_victim);
             s_ch_t++;
-            if (s_ch_t <= CH_FROZEN_PUSH) {
+            if (s_ch_t < CH_FROZEN_PUSH) {
+                return 0; /* control window: nothing pressed (see CH_FROZEN_MAX) */
+            }
+            if (s_ch_t == CH_FROZEN_PUSH) {
+                s_ch_drift = at_isqrt(at_planar_dist2(me->x_position, me->z_position, s_ch_x, s_ch_z));
+                s_ch_x = me->x_position;
+                s_ch_z = me->z_position;
+                return 0;
+            }
+            if (s_ch_t <= 2 * CH_FROZEN_PUSH) {
                 at_pad(s_ch_victim, 0, 100, 0);
                 return 0;
             }
-            if (s_ch_t < CH_FROZEN_PUSH + 10) {
+            if (s_ch_t < 2 * CH_FROZEN_PUSH + 10) {
                 return 0;
             }
             {
@@ -2266,8 +2544,9 @@ static s32 sc_challenge(u32 f, const AtChallenge *ch) {
                     at_check(s_ch_victim, "fight_goes_on", (m != (1 << s_players) - 1) && (s32)current_map == ch->map,
                              m, s_ch_expect_mask);
                 } else {
-                    at_check(s_ch_victim, "knocked_out_is_frozen", (me->PaaD->unk1F4 & TXT_FREEZE_BIT) && moved <= CH_FROZEN_MAX,
-                             moved, CH_FROZEN_MAX);
+                    at_check(s_ch_victim, "knocked_out_is_frozen",
+                             (me->PaaD->unk1F4 & TXT_FREEZE_BIT) && moved <= s_ch_drift + CH_FROZEN_MAX,
+                             moved, s_ch_drift + CH_FROZEN_MAX);
                     at_check(s_ch_victim, "others_still_in", (m & ~s_ch_expect_mask) == 0 && (s32)current_map == ch->map,
                              m, s_ch_expect_mask);
                 }
@@ -2295,6 +2574,8 @@ static s32 sc_challenge(u32 f, const AtChallenge *ch) {
             s_ch_t++;
             if (s_ch->end == CH_END_WIN_ARENA || s_ch->end == CH_END_WIN_BOSS) {
                 at_ch_finish();     /* keep the last player on the prize until it is taken */
+            } else if (s_ch->end == CH_END_LOSE) {
+                at_ch_nudge(s_players - 1);
             }
             if ((s32)current_map != ch->map) {
                 at_check(-1, "challenge_ended", 1, (s32)s_ch_t, CH_EXIT_LIMIT);
@@ -2312,7 +2593,8 @@ static s32 sc_challenge(u32 f, const AtChallenge *ch) {
             if (d != NULL) {
                 at_check(-1, "try_again_shown", 1, (s32)s_ch_t, CH_EXIT_LIMIT);
                 at_ch_next(11);
-            } else if ((s32)current_map != ch->map || s_ch_t > CH_EXIT_LIMIT) {
+            } else if ((s32)current_map != ch->map
+                       || s_ch_t > ((s_ch->kill == CH_KILL_RACE) ? CH_RACE_LIMIT : CH_EXIT_LIMIT)) {
                 at_check(-1, "try_again_shown", 0, current_map, ch->map);
                 return 1;
             }
@@ -2385,11 +2667,18 @@ static s32 sc_challenge(u32 f, const AtChallenge *ch) {
             if (s_players >= 2) {
                 at_check(-1, "retry_splitscreen", at_split_ok(), recomp_ss_autotest_state(AT_FS_ACTIVE), 0);
                 for (i = 1; i < s_players; i++) {
-                    at_check(i, "retry_kong_distinct", current_character_index[i] != current_character_index[0],
-                             current_character_index[i], current_character_index[0]);
+                    if (ch->boss_kong >= 0) {
+                        at_check(i, "retry_kong_is_race_kong", current_character_index[i] == ch->boss_kong,
+                                 current_character_index[i], ch->boss_kong);
+                    } else {
+                        at_check(i, "retry_kong_distinct", current_character_index[i] != current_character_index[0],
+                                 current_character_index[i], current_character_index[0]);
+                    }
                 }
             }
-            at_check(-1, "retry_game_running", at_find_actor(ACTOR_MINIGAME_CONTROLLER) != NULL, 0, 1);
+            if (ch->kill != CH_KILL_RACE) {
+                at_check(-1, "retry_game_running", at_find_actor(ACTOR_MINIGAME_CONTROLLER) != NULL, 0, 1);
+            }
             return 1;
         default:
             r = at_ch_arrive(ch->exit_map);
@@ -2398,6 +2687,13 @@ static s32 sc_challenge(u32 f, const AtChallenge *ch) {
             at_check(-1, "exit_map", 1, current_map, ch->exit_map);
             at_check(-1, "everyone_back", (s32)cc_number_of_players == s_players, cc_number_of_players, s_players);
             at_check(-1, "nobody_left_frozen", at_any_frozen() == 0 && at_ko_mask() == 0, at_any_frozen(), at_ko_mask());
+            /* A race (2026-12-19) put everyone in as one Kong; each must come back out as their own. */
+            if (ch->kill == CH_KILL_RACE && s_players >= 2) {
+                for (i = 1; i < s_players; i++) {
+                    at_check(i, "own_kong_back", current_character_index[i] != current_character_index[0],
+                             current_character_index[i], current_character_index[0]);
+                }
+            }
             return 1;
     }
 }
@@ -2417,6 +2713,63 @@ static s32 sc_arena_win(u32 f)  { return sc_challenge(f, &s_ch_arena_win); }
 static s32 sc_bonus_lose(u32 f) { return sc_challenge(f, &s_ch_bonus_lose); }
 static s32 sc_bonus_win(u32 f)  { return sc_challenge(f, &s_ch_bonus_win); }
 static s32 sc_bonus_retry(u32 f) { return sc_challenge(f, &s_ch_bonus_retry); }
+
+/* Coverage rows (2026-12-19): the same drivers on every other boss, arena and free-roam bonus game. */
+static const AtChallenge s_ch_boss_lose_aztec = { MAP_AZTEC_DOGADON, CH_VIA_BOSS_DOOR, 1, CH_END_LOSE, MAP_TROFF_N_SCOFF, 0, CH_KILL_HIT, 0, CH_PROMPT_NONE, MAP_AZTEC };
+static const AtChallenge s_ch_boss_lose_factory = { MAP_FACTORY_MAD_JACK, CH_VIA_BOSS_DOOR, 3, CH_END_LOSE, MAP_TROFF_N_SCOFF, 0, CH_KILL_HIT, 0, CH_PROMPT_NONE, MAP_FACTORY };
+static const AtChallenge s_ch_boss_lose_galleon = { MAP_GALLEON_PUFFTOSS, CH_VIA_BOSS_DOOR, 2, CH_END_LOSE, MAP_TROFF_N_SCOFF, 0, CH_KILL_HIT, 0, CH_PROMPT_NONE, MAP_GALLEON };
+static const AtChallenge s_ch_boss_lose_fungi = { MAP_FUNGI_DOGADON, CH_VIA_BOSS_DOOR, 4, CH_END_LOSE, MAP_TROFF_N_SCOFF, 0, CH_KILL_HIT, 0, CH_PROMPT_NONE, MAP_FUNGI };
+static const AtChallenge s_ch_boss_lose_caves = { MAP_CAVES_ARMY_DILLO, CH_VIA_BOSS_DOOR, 0, CH_END_LOSE, MAP_TROFF_N_SCOFF, 0, CH_KILL_HIT, 0, CH_PROMPT_NONE, MAP_CAVES };
+static const AtChallenge s_ch_boss_lose_castle = { MAP_CASTLE_KING_KUT_OUT, CH_VIA_BOSS_DOOR, 2, CH_END_LOSE, MAP_TROFF_N_SCOFF, 0, CH_KILL_HIT, 0, CH_PROMPT_NONE, MAP_CASTLE };
+static const AtChallenge s_ch_arena_lose_kritter_karnage = { MAP_BATTLE_ARENA_KRITTER_KARNAGE, CH_VIA_BARREL, -1, CH_END_LOSE, MAP_JAPES, 0, CH_KILL_HIT, 1, CH_PROMPT_NONE, 0 };
+static const AtChallenge s_ch_arena_lose_arena_ambush = { MAP_BATTLE_ARENA_ARENA_AMBUSH, CH_VIA_BARREL, -1, CH_END_LOSE, MAP_JAPES, 0, CH_KILL_HIT, 1, CH_PROMPT_NONE, 0 };
+static const AtChallenge s_ch_arena_lose_more_kritter_karnage = { MAP_BATTLE_ARENA_MORE_KRITTER_KARNAGE, CH_VIA_BARREL, -1, CH_END_LOSE, MAP_JAPES, 0, CH_KILL_HIT, 1, CH_PROMPT_NONE, 0 };
+static const AtChallenge s_ch_arena_lose_forest_fracas = { MAP_BATTLE_ARENA_FOREST_FRACAS, CH_VIA_BARREL, -1, CH_END_LOSE, MAP_JAPES, 0, CH_KILL_HIT, 1, CH_PROMPT_NONE, 0 };
+static const AtChallenge s_ch_arena_lose_bish_bash_brawl = { MAP_BATTLE_ARENA_BISH_BASH_BRAWL, CH_VIA_BARREL, -1, CH_END_LOSE, MAP_JAPES, 0, CH_KILL_HIT, 1, CH_PROMPT_NONE, 0 };
+static const AtChallenge s_ch_arena_lose_kamikaze_kremlings = { MAP_BATTLE_ARENA_KAMIKAZE_KREMLINGS, CH_VIA_BARREL, -1, CH_END_LOSE, MAP_JAPES, 0, CH_KILL_HIT, 1, CH_PROMPT_NONE, 0 };
+static const AtChallenge s_ch_arena_lose_plinth_panic = { MAP_BATTLE_ARENA_PLINTH_PANIC, CH_VIA_BARREL, -1, CH_END_LOSE, MAP_JAPES, 0, CH_KILL_HIT, 1, CH_PROMPT_NONE, 0 };
+static const AtChallenge s_ch_arena_lose_pinnacle_palaver = { MAP_BATTLE_ARENA_PINNACLE_PALAVER, CH_VIA_BARREL, -1, CH_END_LOSE, MAP_JAPES, 0, CH_KILL_HIT, 1, CH_PROMPT_NONE, 0 };
+static const AtChallenge s_ch_arena_lose_shockwave_showdown = { MAP_BATTLE_ARENA_SHOCKWAVE_SHOWDOWN, CH_VIA_BARREL, -1, CH_END_LOSE, MAP_JAPES, 0, CH_KILL_HIT, 1, CH_PROMPT_NONE, 0 };
+static const AtChallenge s_ch_bonus_lose_snoop = { MAP_STEALTHY_SNOOP_VERY_EASY, CH_VIA_BARREL, -1, CH_END_LOSE, MAP_JAPES, 0, CH_KILL_FALL, 0, CH_PROMPT_QUIT, 0 };
+static const AtChallenge s_ch_bonus_lose_stash = { MAP_STASH_SNATCH_EASY, CH_VIA_BARREL, -1, CH_END_LOSE, MAP_JAPES, 0, CH_KILL_FALL, 0, CH_PROMPT_QUIT, 0 };
+static const AtChallenge s_ch_bonus_lose_salvage = { MAP_SPLISH_SPLASH_SALVAGE_EASY, CH_VIA_BARREL, -1, CH_END_LOSE, MAP_JAPES, 0, CH_KILL_TIMER, 0, CH_PROMPT_QUIT, 0 };
+/* Speedy Swing Sortie is lost on its timer only: batch 10 (2026-12-19, 4P) dropped player 1 below
+ * the vines as a fall and 900 ticks later they stood idle (cs 12), not out - like Salvage. */
+static const AtChallenge s_ch_bonus_lose_sortie = { MAP_SPEEDY_SWING_SORTIE_EASY, CH_VIA_BARREL, -1, CH_END_LOSE, MAP_JAPES, 0, CH_KILL_TIMER, 0, CH_PROMPT_QUIT, 0 };
+static s32 sc_boss_lose_aztec(u32 f) { return sc_challenge(f, &s_ch_boss_lose_aztec); }
+static s32 sc_boss_lose_factory(u32 f) { return sc_challenge(f, &s_ch_boss_lose_factory); }
+static s32 sc_boss_lose_galleon(u32 f) { return sc_challenge(f, &s_ch_boss_lose_galleon); }
+static s32 sc_boss_lose_fungi(u32 f) { return sc_challenge(f, &s_ch_boss_lose_fungi); }
+static s32 sc_boss_lose_caves(u32 f) { return sc_challenge(f, &s_ch_boss_lose_caves); }
+static s32 sc_boss_lose_castle(u32 f) { return sc_challenge(f, &s_ch_boss_lose_castle); }
+static s32 sc_arena_lose_kritter_karnage(u32 f) { return sc_challenge(f, &s_ch_arena_lose_kritter_karnage); }
+static s32 sc_arena_lose_arena_ambush(u32 f) { return sc_challenge(f, &s_ch_arena_lose_arena_ambush); }
+static s32 sc_arena_lose_more_kritter_karnage(u32 f) { return sc_challenge(f, &s_ch_arena_lose_more_kritter_karnage); }
+static s32 sc_arena_lose_forest_fracas(u32 f) { return sc_challenge(f, &s_ch_arena_lose_forest_fracas); }
+static s32 sc_arena_lose_bish_bash_brawl(u32 f) { return sc_challenge(f, &s_ch_arena_lose_bish_bash_brawl); }
+static s32 sc_arena_lose_kamikaze_kremlings(u32 f) { return sc_challenge(f, &s_ch_arena_lose_kamikaze_kremlings); }
+static s32 sc_arena_lose_plinth_panic(u32 f) { return sc_challenge(f, &s_ch_arena_lose_plinth_panic); }
+static s32 sc_arena_lose_pinnacle_palaver(u32 f) { return sc_challenge(f, &s_ch_arena_lose_pinnacle_palaver); }
+static s32 sc_arena_lose_shockwave_showdown(u32 f) { return sc_challenge(f, &s_ch_arena_lose_shockwave_showdown); }
+static s32 sc_bonus_lose_snoop(u32 f) { return sc_challenge(f, &s_ch_bonus_lose_snoop); }
+static s32 sc_bonus_lose_stash(u32 f) { return sc_challenge(f, &s_ch_bonus_lose_stash); }
+static s32 sc_bonus_lose_salvage(u32 f) { return sc_challenge(f, &s_ch_bonus_lose_salvage); }
+static s32 sc_bonus_lose_sortie(u32 f) { return sc_challenge(f, &s_ch_bonus_lose_sortie); }
+
+/* Beetle races (2026-12-19): everyone in as the race's Kong (Tiny 3 for Aztec, Lanky 2 for Caves),
+ * from the level the race's entrance is in. Exits per 805FF544's table: Aztec (0x26), Caves (0x48). */
+static const AtChallenge s_ch_race_lose_aztec = { MAP_AZTEC_BEETLE_RACE, CH_VIA_LEVEL, 3, CH_END_LOSE, MAP_AZTEC, 0, CH_KILL_RACE, 0, CH_PROMPT_QUIT, MAP_AZTEC };
+static const AtChallenge s_ch_race_lose_caves = { MAP_CAVES_BEETLE_RACE, CH_VIA_LEVEL, 2, CH_END_LOSE, MAP_CAVES, 0, CH_KILL_RACE, 0, CH_PROMPT_QUIT, MAP_CAVES };
+static const AtChallenge s_ch_race_retry_aztec = { MAP_AZTEC_BEETLE_RACE, CH_VIA_LEVEL, 3, CH_END_LOSE, MAP_AZTEC_BEETLE_RACE, 0, CH_KILL_RACE, 0, CH_PROMPT_RETRY, MAP_AZTEC };
+static s32 sc_race_lose_aztec(u32 f) { return sc_challenge(f, &s_ch_race_lose_aztec); }
+static s32 sc_race_lose_caves(u32 f) { return sc_challenge(f, &s_ch_race_lose_caves); }
+static s32 sc_race_retry_aztec(u32 f) { return sc_challenge(f, &s_ch_race_retry_aztec); }
+/* Minecart rides reuse the race shape (2026-12-20): nobody dies on one, and losing is doing
+ * nothing - the cart rides itself to Squawks at the end, who judges the team's coins
+ * (func_global_asm_806C4414: under 50 on Japes -> 806ACC00(1), Try Again). Measured 1P, 2026-12-20:
+ * Try Again 4517 ticks after boarding, and B leaves to Jungle Japes itself (map 7). */
+static const AtChallenge s_ch_cart_lose_japes = { MAP_JAPES_MINECART, CH_VIA_LEVEL, 1, CH_END_LOSE, MAP_JAPES, 0, CH_KILL_RACE, 0, CH_PROMPT_QUIT, 0 };
+static s32 sc_cart_lose_japes(u32 f) { return sc_challenge(f, &s_ch_cart_lose_japes); }
 
 /* ---- driver ----------------------------------------------------------- */
 /* Limits in game ticks. dk64recomp_every_frame runs once per game logic tick, about 30 a second

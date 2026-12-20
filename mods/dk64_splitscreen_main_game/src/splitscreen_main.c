@@ -269,6 +269,37 @@ static u8 map_is_coop_boss(Maps map) {
     }
 }
 
+/* Co-op beetle races (2026-12-19, the user asked for races as 4P splitscreen). Handled exactly like
+ * a co-op boss: not splitscreen-eligible (so the detour bookkeeping saves everyone's position and
+ * the Kong snapshot holds their own Kongs), made multiplayer by splitscreen_decide_player_count,
+ * everyone as the race's Kong. That Kong is fixed per map - the race's banana and its intro are
+ * that Kong's. The engine side (us.toml hooks on func_race_8002E2C8 / 8002D524, rationale at
+ * ss_race_racers in src/game/recomp_api.cpp) spawns the AI beetle in co-op and ends the race at
+ * the first finisher. Unlike a boss, a race has a Try Again that reloads the race map from itself;
+ * the capture in 805FF5A0 keeps that reload co-op (ev=race_retry).
+ * Not here yet: the seal race, the car races, and the Fungi and Castle minecarts - see ARCHITECTURE.md. */
+static u8 map_coop_race_kong(Maps map) {
+    switch ((u16)map) {
+        case MAP_AZTEC_BEETLE_RACE:
+            return KONG_TINY;
+        case MAP_CAVES_BEETLE_RACE:
+            return KONG_LANKY;
+        /* The Jungle Japes minecart ride (2026-12-20): one cart per player, each bound to its own
+         * rider by the engine (ss_minecart_rider, recomp_api.cpp). Diddy's ride, like the race's
+         * Kong. Fungi's and Castle's rides are not here yet: their cart is placed by the map
+         * setup, one per map, and Castle's reverses the shared track in place. */
+        case MAP_JAPES_MINECART:
+            return KONG_DIDDY;
+        default:
+            return 0xFF;
+    }
+}
+
+/* Maps that run multiplayer with every player as one fixed Kong: the co-op bosses and races. */
+static u8 map_is_coop_single_kong(Maps map) {
+    return map_is_coop_boss(map) || (map_coop_race_kong(map) != 0xFF);
+}
+
 /* The boss's required Kong, captured by func_global_asm_805FF5A0 while we are still on the map
  * with the boss door (Troff 'n' Scoff), from the same table and level index the door's own check
  * reads (func_global_asm_8064EB9C, propScripts.c:3272-3280). Captured there rather than at the
@@ -457,7 +488,7 @@ static void splitscreen_decide_player_count(void) {
         /* Co-op boss fight (2026-12-08): everyone goes in, as the boss's Kong. Only when the
          * boss door was walked through from a co-op session (s_boss_kong is captured only
          * then), so a true single-player session's boss is untouched. */
-        if (map_is_coop_boss(current_map) && boss_kong <= KONG_CHUNKY) {
+        if (map_is_coop_single_kong(current_map) && boss_kong <= KONG_CHUNKY) {
             info = get_unlocked_kongs();
             active_count = calculate_active_player_count(info.roster_count);
             controller_count = recomp_get_effective_player_count();
@@ -735,7 +766,7 @@ RECOMP_CALLBACK("*", "recomp_on_map_load") void splitscreen_share_arrival_point(
      * A co-op boss map (2026-12-08) is the exception to "a detour runs as one player": it is
      * multiplayer, so this callback does run there, and must leave the pending set alone -
      * a lost fight exits back to Troff 'n' Scoff, where everyone should be put back. */
-    if (s_shop_return_count != 0 && !map_is_coop_boss(current_map)) {
+    if (s_shop_return_count != 0 && !map_is_coop_single_kong(current_map)) {
         u8 restored = 0;
 
         /* Only restore on returning to the exact map the positions were taken
@@ -1555,7 +1586,7 @@ RECOMP_CALLBACK("*", "dk64recomp_every_frame") void splitscreen_input_probe(void
      * shop's single-Kong map cannot overwrite it. Nor on a co-op boss map (2026-12-08):
      * everyone there is the boss Kong, and the snapshot must still hold each player's own
      * Kong when the fight ends, so they come back out as who they went in as. */
-    if (s_we_forced_multiplayer && cc_number_of_players >= 2 && !map_is_coop_boss(current_map)) {
+    if (s_we_forced_multiplayer && cc_number_of_players >= 2 && !map_is_coop_single_kong(current_map)) {
         u8 i;
         for (i = 0; i < cc_number_of_players && i < MAX_SPLITSCREEN_PLAYERS; i++) {
             u8 c = current_character_index[i];
@@ -1858,7 +1889,7 @@ static u8 current_map_is_adventure_splitscreen(void) {
         /* Co-op boss maps too (2026-12-08): with 2+ players a map outside this test gets the
          * throwaway flag block, and the boss's key and defeated flags would be lost. */
         s_flag_map_cache_val = map_is_splitscreen_eligible(current_map)
-                            || map_is_coop_boss(current_map);
+                            || map_is_coop_single_kong(current_map);
     }
     return s_flag_map_cache_val;
 }
@@ -2667,6 +2698,9 @@ RECOMP_PATCH void func_global_asm_805FF5A0(Maps map) {
                 level = 0;
             }
             s_boss_kong = D_global_asm_807446F0[level];
+        } else if (map_coop_race_kong(map) != 0xFF) {
+            /* Co-op beetle race (2026-12-19): the race's own Kong, whoever walked in. */
+            s_boss_kong = map_coop_race_kong(map);
         }
         recomp_printf("[SS] t=%d m=%d np=%d p=%d ev=detour to=%d how=%s kong=%d req=%X req_type=%d\n",
             (int)object_timer, (int)current_map, (int)cc_number_of_players,
@@ -2674,6 +2708,18 @@ RECOMP_PATCH void func_global_asm_805FF5A0(Maps map) {
             (best == 0xFF) ? -1 : (int)s_shop_entry_kong,
             (u32)gCurrentActorPointer,
             (gCurrentActorPointer != NULL) ? (int)gCurrentActorPointer->unk58 : -1);
+    }
+
+    /* Co-op race Try Again (2026-12-19): A on the Try Again dialog reloads the race map from itself
+     * (806ACCE8 -> 805FF378(current_map, 0)). The block above only captures on leaving a
+     * splitscreen map, so without this the retry would come back single player. Everyone stays in,
+     * as the race's Kong; the positions saved on the way in are untouched (the restore is held off
+     * while on a co-op single-Kong map) and still apply on the way out. */
+    if (s_we_forced_multiplayer && cc_number_of_players >= 2 && map == current_map
+            && map_coop_race_kong(map) != 0xFF) {
+        s_boss_kong = map_coop_race_kong(map);
+        recomp_printf("[SS] t=%d m=%d np=%d p=* ev=race_retry kong=%d\n",
+            (int)object_timer, (int)current_map, (int)cc_number_of_players, (int)s_boss_kong);
     }
 }
 
