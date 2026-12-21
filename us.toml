@@ -1182,6 +1182,19 @@ func = "func_global_asm_8072F120"
 before_vram = 0x8072F1BC
 text = "{ extern int32_t ss_adv_split(uint8_t*); if (ss_adv_split(rdram)) { ctx->r3 = 1; } }"
 
+# --- Climbing: another player's jump no longer re-grabs your tree (2026-12-20) ---
+# 8072F120 checks every player for a tree/vine to grab, from inside one player's tick and gated
+# on that player's state only, so a jumping player 2 re-grabbed player 1 mid-climb (cs 0x59 back
+# to progress 0: the climb stalled). Reasoning and measurements at ss_climb_skip_other
+# (src/game/recomp_api.cpp). 0x8072F184 lbu $t8, does_player_exist; 0x8072F188 beql $t8, $zero
+# skips that player (its delay slot, s0++, runs only when taken; $v0, the loop bound, is not
+# touched on that path). Clearing $t8 for every player but the one whose tick this is takes the
+# loop's own skip. Not a delay slot; no label at 0x8072F188.
+[[patches.hook]]
+func = "func_global_asm_8072F120"
+before_vram = 0x8072F188
+text = "{ extern int32_t ss_climb_skip_other(uint8_t*, gpr); if (ss_climb_skip_other(rdram, ctx->r16)) { ctx->r24 = 0; } }"
+
 [[patches.hook]]
 func = "func_global_asm_806E41EC"
 before_vram = 0x806E4278

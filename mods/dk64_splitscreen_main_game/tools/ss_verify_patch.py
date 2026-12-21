@@ -105,6 +105,14 @@ PATCHES = [
     ("patches/patches_ui.c",
      "func_global_asm_80645700",
      "lib/dk64_decomp/src/global_asm/propScripts.c", 735, 767),
+    # 2026-12-20 Kongs carry Kongs: the throw message of a carried player is noted.
+    ("patches/patches_ui.c",
+     "func_global_asm_8067A784",
+     "lib/dk64_decomp/src/global_asm/code_7CA80.c", 1070, 1078),
+    # 2026-12-20 Kongs carry Kongs: a thrown Kong's knockback runs at the barrel's speed.
+    ("patches/patches_ui.c",
+     "func_global_asm_806D6F64",
+     "lib/dk64_decomp/src/global_asm/code_D78D0.c", 1475, 1497),
 ]
 
 

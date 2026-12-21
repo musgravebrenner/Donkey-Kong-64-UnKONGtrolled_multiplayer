@@ -138,8 +138,9 @@ those are documented in full below.
   automated play-tests only (2026-12-18).
 
 **Implemented, awaiting a play-test:** co-op boss fights, minigames for all players, Krusha as a
-player, the per-viewport HUD and personal pause menu, co-op death and respawn, and many smaller
-fixes. The current list, with what each fix rests on, is the
+player, the per-viewport HUD and personal pause menu, co-op death and respawn, co-op Baboon Blast,
+controllers that keep their player number across areas, Kongs lifting and throwing each other like
+small barrels, tree climbs no longer stalling when another player jumps, and many smaller fixes. The current list, with what each fix rests on, is the
 [subsystem status table](docs/splitscreen/ARCHITECTURE.md#subsystem-status).
 
 **Not working yet:** the Japes tunnel goes dark for the player inside it, some distance-rendered
@@ -417,6 +418,12 @@ mod calls it.
   `func_global_asm_80679DC4`, makes that function return when both the victim and the source are
   player Kongs. Kong Battle's Kong-vs-Kong hitboxes otherwise hurt whichever Kong was stacked on
   another at arrival. Each dropped hit logs `ev=pvp_drop`.
+* **Climbing** (2026-12-20): `ss_climb_skip_other`, called from a hook in
+  `func_global_asm_8072F120`, the game's "grab a tree or vine" check. That function tests every
+  player, but runs from inside one player's update and only asks whether *that* player may grab.
+  The climb itself is what stops a player re-grabbing its own tree, so in co-op another player's
+  jump re-grabbed you mid-climb, and the climb stalled in the grab animation. Now each player is
+  checked only during their own update, as in single player. Logs `ev=climbskip`.
 
 Every helper is gated so that it does nothing outside Adventure co-op. Kong Battle and single player
 take the vanilla path.

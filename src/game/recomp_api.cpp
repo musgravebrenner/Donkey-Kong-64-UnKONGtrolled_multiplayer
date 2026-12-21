@@ -1251,6 +1251,55 @@ extern "C" int32_t ss_adv_split(uint8_t* rdram) {
     }
 }
 
+/* Climbs stall when another player jumps (us.toml hook in func_global_asm_8072F120 at
+ * 0x8072F188, 2026-12-20). Returns 1 to skip player `i` in that function's loop.
+ *
+ * User: "climbing trees sometimes stalls partway through climbing". 8072F120 (code_133A90.c:127)
+ * runs 8072F230 - "is this player at a tree or vine? then grab it" - for EVERY player, but it is
+ * called from inside ONE player's tick (code_CEAE0.c:418), gated on THAT player: its state has
+ * flag 0x80 (u16 at +4 of the state table D_80750B50, read from the ROM: the airborne states 23,
+ * 25-32, 34, 42, 62, 81, 88, 90, 142) and its unk100 is 0. The tree-climb handler 806DD24C
+ * re-arms unk100 every frame, which is what stops single player re-grabbing the tree it is on.
+ * In co-op the other player's jump runs the check for the climber too, ignoring that guard:
+ * setAction(0xB) -> 806ECC48 (action_initiation_function_list[0xB], from the ROM) puts the
+ * climber back to cs 0x59 progress 0, the grab animation, with the stick ignored. Measured in the
+ * user's session: DK Isles t=3835-3870, 35 ticks stuck at y=643 while player 2 was in cs 62; and
+ * by coop_tree_climb before this hook: a re-grab on each of player 2's two jumps, 14 units
+ * climbed in 70 ticks against ~1.5 a tick undisturbed.
+ *
+ * Fix: in Adventure co-op only the player whose tick this is (cc_player_index 0x807FC929, set by
+ * 8067B100 at that player's pre-update) is checked - which is exactly single player's behaviour,
+ * per player. Kong Battle keeps the vanilla loop (the working baseline; ss_adv_split).
+ * Log: ev=climbskip, at most once a second per player, when the player skipped is on a climbable
+ * (cs 0x59 tree, 0x57 vine) - the case the vanilla loop would have re-grabbed. */
+extern "C" int32_t ss_climb_skip_other(uint8_t* rdram, gpr i) {
+    static int32_t s_last_log[4] = { -1000, -1000, -1000, -1000 };
+    int32_t p = (int32_t)(i & 0xFF);
+    int32_t cur = MEM_BU(0x0, (int32_t)0x807FC929);
+    if (p == cur || !ss_adv_split(rdram)) {
+        return 0;
+    }
+    if (p < 4) {
+        gpr e = (gpr)(int32_t)MEM_W(0x0, (int32_t)0x807FC924) + (gpr)p * 0x2F0;
+        gpr pl = (gpr)(int32_t)MEM_W(0x4, e);
+        int32_t now = MEM_W(0x0, (int32_t)0x8076A064);
+        if (((uint32_t)pl - 0x80000000u) < 0x00800000u) {
+            int32_t cs = MEM_BU(0x154, pl);
+            if ((cs == 0x59 || cs == 0x57) && (now - s_last_log[p] >= 60 || now < s_last_log[p])) {
+                s_last_log[p] = now;
+                ss_push_s("[SS] t=0 m=");  ss_push_i(MEM_W(0x0, (int32_t)0x8076A0A8));
+                ss_push_s(" np=");         ss_push_i(MEM_BU(0x0, (int32_t)0x807FC928));
+                ss_push_s(" p=");          ss_push_i(p);
+                ss_push_s(" ev=climbskip by="); ss_push_i(cur);
+                ss_push_s(" cs=");         ss_push_i(cs);
+                ss_push_s(" csp=");        ss_push_i(MEM_BU(0x155, pl));
+                ss_push_c((char)10);
+            }
+        }
+    }
+    return 1;
+}
+
 /* Bananaport pads armed for each other (us.toml entry hook on func_global_asm_8063EA14, the
  * prop-script condition evaluator, 2026-12-18). Returns 1 to force condition 0x01(1,0,*) TRUE.
  *

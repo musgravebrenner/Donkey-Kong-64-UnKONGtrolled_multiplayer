@@ -3676,6 +3676,7 @@ static void ss_respawn_track(u8 new_map); /* co-op respawn points, defined below
 /* Once per frame, from the game update. */
 static void ss_relay_frame(u8 new_map); /* minigame relay bookkeeping, further down */
 static void ss_blast_frame(u8 new_map); /* co-op Baboon Blast, further down */
+static void ss_carry_frame(u8 new_map); /* Kongs carry Kongs, further down */
 
 /* Set while a map load is pending (D_global_asm_8076A0B1 bit 1, see ss_pause_update). */
 static u8 ss_pause_load_seen;
@@ -3718,6 +3719,7 @@ void ss_pause_update(void) {
         ss_respawn_track(new_map);
         ss_blast_frame(new_map);
     }
+    ss_carry_frame(new_map); /* also outside Adventure split: lets go of a Kong still held */
     if (!ss_adventure_splitscreen() || (is_cutscene_active == 1) || ss_try_again_up()) {
         ss_pause_close_all(!ss_adventure_splitscreen() ? "mode" : (is_cutscene_active == 1) ? "cutscene" : "tryagain");
         return;
@@ -4850,6 +4852,479 @@ RECOMP_PATCH void func_global_asm_80645700(Struct80645700_sp20 **arg0, s32 arg1,
             }
         }
     }
+}
+#undef malloc
+
+/* --- Kongs pick each other up (2026-12-20) ------------------------------------------------------
+ *
+ * User: "I want to be able to pickup other kongs. if both kongs are standing still and one presses
+ * b it should do the same animation as picking up a small barrel, and lift the other kong above
+ * their head. they should be able to throw them just like a barrel. it will do damage and do the
+ * knockback animation while throwing the kong as far as a barrel would go."
+ *
+ * How the game lifts a small barrel (read from the decomp, and from RecompiledFuncs where it is
+ * GLOBAL_ASM, 2026-12-20; ARCHITECTURE.md "Kongs carry Kongs" has the addresses):
+ *   OFFER  the barrel's post-update (8067A1DC case 9) queues message 0x1000 to a Kong facing it.
+ *          The Kong's next pre-update (806794EC, at 0x806799A0) turns that into
+ *          D_807FBB70.unk1C = 1 and the barrel pointer at D_807FBB70+0x20 (D_global_asm_807FBB90).
+ *   LIFT   B in the idle and walk input sets runs 806E41EC, which with unk1C set (always allowed
+ *          with 2+ players) calls setAction(3). Its handler 806EC8C4 takes D_807FBB90 as the
+ *          target (PaaD->unk1B0), plays animation 0x2B and enters cs 0x47; at progress 2 the
+ *          target becomes the carried object, PaaD->unk1AC.
+ *   CARRY  cs 0x48/0x49. Every frame the carrier sends the carried actor a type-0x20 "set your
+ *          position" message at the midpoint of its hand bones (806CEE64 -> 806CEFBC ->
+ *          8067A70C), and the receiver's own pre-update writes x/y/z. That code is generic: it
+ *          moves any actor, a Kong included.
+ *   THROW  B while carrying -> cs 0x4B, which calls 8067A784(carrier, carried, y_rotation, vy,
+ *          forward) and clears PaaD->unk1AC (vy/forward by thrower: DK, Lanky 40/240, Diddy 40/160,
+ *          Tiny 40/120, Chunky, Krusha 100/400; the air throw, cs 0x4D, has its own table). The
+ *          barrel flies on that message. Z puts it down instead (cs 0x4A).
+ * A Kong never offers itself (the Kong collision table has no type-9 "liftable" entry), and a
+ * Kong does nothing with the pickup or throw messages. So, in Adventure splitscreen:
+ *   - a standing Kong (cs 0x0C) facing another standing Kong within reach is offered it, with the
+ *     very 0x1000 message a barrel sends. The B press, the lift animation, the carry and the throw
+ *     animation are then the game's own barrel code, untouched;
+ *   - the Kong being carried is frozen (SS_PAUSE_FREEZE_BIT), non-solid (noclip_byte 1, which the
+ *     carrier's actor-vs-actor test skips - code_7BBD0.c:40) and its own fall is cancelled every
+ *     frame, so the hand messages alone place it;
+ *   - the throw (8067A784, patched below to note it) is a hit from the carrier: setAction(0x2E),
+ *     the game's own hurt (806EEAF8: one health segment in co-op, since 806C9830 charges a player
+ *     attacker exactly -1; knockback animation 0x24 in cs 0x31; 100 frames of invulnerability).
+ *     The hurt sends a Kong away from its attacker, so the thrown Kong is first placed out along
+ *     the throw's heading (clear of the carrier) and turned to face the thrower; the knockback
+ *     then runs at the barrel's forward speed for that thrower (806D6F64, patched below, with the
+ *     top speed PaaD->unk38 raised for the flight and put back on landing). DK's throw, measured
+ *     2026-12-20 on open ground: 6 units a frame for 24 frames, landing 183 units from the
+ *     thrower; a barrel's first bounce comes at about 60-90 and it bounces on;
+ *   - put down (Z), or dropped because the carrier was hit (806CF42C): it is simply let go.
+ * Log: ev=carry what=offer|lift|throw|fly|land|drop. */
+#define SS_CARRY_REACH 40.0f      /* planar distance within which a standing Kong can be lifted */
+#define SS_CARRY_DY 20.0f         /* ...and height difference */
+#define SS_CARRY_CONE 0x200       /* ...within 45 degrees of the carrier's heading (4096 a turn) */
+#define SS_CARRY_THROW_GAP 36.0f  /* the thrown Kong starts this far out along the throw heading: */
+                                  /* outside the carrier's collision. At 20 (2026-12-20) the     */
+                                  /* flight started inside it and slid round the carrier, 90     */
+                                  /* degrees a step, landing 30-60 units off; two Kongs 30-33   */
+                                  /* apart stand without pushing (coop_friendly_fire, this test) */
+#define SS_CARRY_FLY_WAIT 6       /* frames for the hurt to start before throwing without it */
+#define SS_CS_IDLE 0x0C
+#define SS_CS_LIFT 0x47           /* 806DA4D8: the lift, target in PaaD->unk1B0 until the grab */
+#define SS_CS_HURT 0x31           /* 806EEAF8's knockback for actions 0x2E/0x2F */
+#define SS_CS_HURT_DEEP 0x37      /* ...its variant when the Kong is in deep water */
+
+extern void func_global_asm_80679200(Actor *arg0, Actor *arg1, s32 arg2, u8 arg3, s32 arg4, void *arg5);
+extern f32 func_global_asm_80612794(s16 arg0); /* sine, 4096 units a turn (x follows it) */
+extern f32 func_global_asm_80612790(s16 arg0); /* cosine (z follows it) */
+extern s16 func_global_asm_80665DE0(f32 arg0, f32 arg1, f32 arg2, f32 arg3);
+
+typedef struct {
+    u8 stage;      /* 0 none; 1 noted by 8067A784; 2 hurt requested; 3 flying */
+    s8 carrier;
+    s16 angle;
+    f32 vy;
+    s16 forward;
+    u8 age;
+    u8 capped;     /* cap0 holds the Kong's own top speed, raised for the flight */
+    f32 cap0;
+    f32 x0, z0;    /* where the flight started, for the landing log */
+} SsThrow;
+
+static s8 ss_carry_held[4];       /* carrier -> the player it carries, or -1 */
+static s8 ss_carry_offered[4];    /* carrier -> the player offered to it last frame, or -1 */
+static u8 ss_carry_froze;         /* bit per carried player whose freeze bit is ours */
+static u8 ss_carry_ready;         /* the tables above hold -1s, not their zero start */
+static SsThrow ss_throw[4];
+
+static s32 ss_carry_index(Actor *a) {
+    s32 i;
+    if (a == NULL) {
+        return -1;
+    }
+    for (i = 0; (i < cc_number_of_players) && (i < 4); i++) {
+        if (character_change_array[i].does_player_exist && (character_change_array[i].playerPointer == a)) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+static Actor *ss_carry_actor(s32 i) {
+    Actor *a;
+    if ((i < 0) || (i >= cc_number_of_players) || (i >= 4) || !character_change_array[i].does_player_exist) {
+        return NULL;
+    }
+    a = character_change_array[i].playerPointer;
+    return ((a != NULL) && (a->PaaD != NULL)) ? a : NULL;
+}
+
+/* From the patched 8067A784: every throw message. Only a throw of a player is ours. */
+static void ss_carry_note_throw(Actor *thrower, Actor *obj, s16 angle, f32 vy, s16 forward) {
+    s32 t;
+    if (!ss_adventure_splitscreen()) {
+        return;
+    }
+    t = ss_carry_index(obj);
+    if (t < 0) {
+        return;
+    }
+    ss_throw[t].stage = 1;
+    ss_throw[t].carrier = (s8)ss_carry_index(thrower);
+    ss_throw[t].angle = angle;
+    ss_throw[t].vy = vy;
+    ss_throw[t].forward = forward;
+    ss_throw[t].age = 0;
+}
+
+/* Is player i somebody else's load right now? */
+static u8 ss_carry_is_held(s32 i) {
+    s32 c;
+    for (c = 0; c < 4; c++) {
+        if (ss_carry_held[c] == i) {
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
+
+static void ss_carry_hold(s32 t, Actor *tp) {
+    if (!(tp->PaaD->unk1F4 & SS_PAUSE_FREEZE_BIT)) {
+        tp->PaaD->unk1F4 |= SS_PAUSE_FREEZE_BIT;
+        ss_carry_froze |= (u8)(1 << t);
+    }
+    tp->noclip_byte = 1;
+    tp->y_velocity = 0.0f;
+    tp->unkB8 = 0.0f;
+    tp->unk9C = tp->y_position; /* no fall damage for the ride when it lands */
+}
+
+static void ss_carry_let_go(s32 t, Actor *tp) {
+    if (ss_carry_froze & (1 << t)) {
+        ss_carry_froze &= (u8)~(1 << t);
+        if (!ss_out[t]) {
+            tp->PaaD->unk1F4 &= ~SS_PAUSE_FREEZE_BIT;
+        }
+    }
+    func_global_asm_806C8D20(tp); /* normal collision */
+    tp->y_velocity = 0.0f;
+    tp->unk9C = tp->y_position;
+}
+
+static void ss_carry_throw(s32 t, Actor *tp) {
+    SsThrow *th = &ss_throw[t];
+    Actor *cp = ss_carry_actor(th->carrier);
+
+    ss_carry_let_go(t, tp);
+    if (cp != NULL) {
+        tp->x_position = cp->x_position + (SS_CARRY_THROW_GAP * func_global_asm_80612794(th->angle));
+        tp->z_position = cp->z_position + (SS_CARRY_THROW_GAP * func_global_asm_80612790(th->angle));
+    }
+    th->x0 = tp->x_position;
+    th->z0 = tp->z_position;
+    tp->unkEE = th->angle;
+    /* Facing the thrower, as a Kong punched in a fight already is. The knockback's move
+     * (806CC970) goes along y_rotation, reversed when that is more than 90 degrees off unkEE, and
+     * writes the result back to unkEE, while the hurt turns y_rotation to face unkEE + 0x800. A
+     * carried Kong faces anywhere, and the first throws measured 2026-12-20 swung round in 90
+     * degree steps as it turned (unkEE 2948 -> 1923 -> 899) and landed 30-40 units off to the side. */
+    tp->y_rotation = (th->angle + 0x800) & 0xFFF;
+    th->capped = 0;
+    tp->PaaD->unkD4 = 0; /* 806EB400 refuses every hurt while this counts down */
+    setAction(0x2E, cp, (u8)t);
+    th->stage = 2;
+    th->age = 0;
+    recomp_printf("[SS] t=0 m=%d np=%d p=%d ev=carry what=throw by=%d angle=%d vy=%d forward=%d\n",
+        (int)current_map, (int)cc_number_of_players, (int)t, (int)th->carrier, (int)th->angle,
+        (int)th->vy, (int)th->forward);
+}
+
+/* A Kong that is free to lift or be lifted: standing still, not frozen, in play, empty-handed -
+ * and a Kong. current_character_index 0-5 are the Kongs and Krusha; 6 is Rambi, 7 Enguarde. The
+ * user's first session with this (2026-12-20) had Kongs lifting a standing Rambi twice (t=21656,
+ * t=29942), since Rambi idles in cs 0x0C like a Kong; an animal buddy is neither lifted nor
+ * lifts. */
+static u8 ss_carry_free(s32 i, Actor *a) {
+    return (current_character_index[i] < 6) && (a->control_state == SS_CS_IDLE) &&
+           !(a->PaaD->unk1F4 & SS_PAUSE_FREEZE_BIT) && !ss_out[i] && (a->PaaD->unk1AC == NULL) &&
+           (ss_carry_held[i] < 0) && !ss_carry_is_held(i);
+}
+
+/* Lifts that must not finish. A lift takes several frames from the B press to the grab (cs 0x47
+ * progress 2), and the offer that allowed it was made while both Kongs stood free, so two Kongs
+ * facing each other who both press B in that window each start lifting the other, and both would
+ * end up holding a Kong that is frozen while carried. So, before the grab: two Kongs lifting each
+ * other -> the higher player number gives way; a Kong lifting a Kong that is busy lifting someone
+ * else -> it gives way; a target that is no longer standing free (walked off, hurt, carried, out)
+ * -> the lift is dropped. Dropping is the game's own abort: 806DA4D8 checks its target with
+ * 8067AF44 every frame, which finds no actor for NULL, so it clears unk1AC/unk1B0 and goes back
+ * to the normal state (806CFF9C). */
+static void ss_carry_check_lifts(void) {
+    s32 c, t;
+    for (c = 0; (c < cc_number_of_players) && (c < 4); c++) {
+        Actor *cp = ss_carry_actor(c);
+        Actor *tp;
+        u8 cancel;
+        if ((cp == NULL) || (cp->control_state != SS_CS_LIFT) || (cp->PaaD->unk1AC != NULL)) {
+            continue;
+        }
+        t = ss_carry_index(cp->PaaD->unk1B0);
+        tp = ss_carry_actor(t);
+        if ((t == c) || (tp == NULL)) {
+            continue;
+        }
+        if ((tp->control_state == SS_CS_LIFT) && (tp->PaaD->unk1AC == NULL)) {
+            cancel = (tp->PaaD->unk1B0 != cp) || (c > t);
+        } else {
+            cancel = !ss_carry_free(t, tp);
+        }
+        if (cancel) {
+            cp->PaaD->unk1B0 = NULL;
+            recomp_printf("[SS] t=0 m=%d np=%d p=%d ev=carry what=cancel to=%d cs=%d\n",
+                (int)current_map, (int)cc_number_of_players, (int)c, (int)t, (int)tp->control_state);
+        }
+    }
+}
+
+static void ss_carry_frame(u8 new_map) {
+    s32 c, t;
+
+    if (new_map || !ss_carry_ready) {
+        /* Every player Actor was rebuilt with the map: nothing is carried and nothing is ours. */
+        ss_carry_ready = 1;
+        for (c = 0; c < 4; c++) {
+            ss_carry_held[c] = -1;
+            ss_carry_offered[c] = -1;
+            ss_throw[c].stage = 0;
+            ss_throw[c].capped = 0; /* the rebuilt Actor has its own top speed */
+        }
+        ss_carry_froze = 0;
+    }
+    if (cc_number_of_players < 2) {
+        return;
+    }
+    ss_carry_check_lifts();
+    /* Loads: keep a carried Kong still, notice a release, and turn a throw into a hit. */
+    for (c = 0; (c < cc_number_of_players) && (c < 4); c++) {
+        Actor *cp = ss_carry_actor(c);
+        t = ss_carry_held[c];
+        if (t >= 0) {
+            Actor *tp = ss_carry_actor(t);
+            if ((cp == NULL) || (tp == NULL) || (cp->PaaD->unk1AC != tp)) {
+                ss_carry_held[c] = -1;
+                if (tp != NULL) {
+                    if ((ss_throw[t].stage == 1) && (ss_throw[t].carrier == c)) {
+                        ss_carry_throw(t, tp);
+                    } else {
+                        ss_carry_let_go(t, tp);
+                        recomp_printf("[SS] t=0 m=%d np=%d p=%d ev=carry what=drop by=%d cs=%d\n",
+                            (int)current_map, (int)cc_number_of_players, (int)t, (int)c,
+                            (cp != NULL) ? (int)cp->control_state : -1);
+                    }
+                }
+            } else {
+                ss_carry_hold(t, tp);
+            }
+        }
+        if ((ss_carry_held[c] < 0) && (cp != NULL) && (cp->PaaD->unk1AC != NULL)) {
+            t = ss_carry_index(cp->PaaD->unk1AC);
+            if ((t >= 0) && (t != c)) {
+                Actor *tp = ss_carry_actor(t);
+                ss_carry_held[c] = (s8)t;
+                ss_throw[t].stage = 0;
+                if ((tp != NULL) && ss_throw[t].capped) {
+                    tp->PaaD->unk38 = ss_throw[t].cap0;
+                }
+                ss_throw[t].capped = 0;
+                if (tp != NULL) {
+                    ss_carry_hold(t, tp);
+                }
+                recomp_printf("[SS] t=0 m=%d np=%d p=%d ev=carry what=lift held=%d\n",
+                    (int)current_map, (int)cc_number_of_players, (int)c, (int)t);
+            }
+        }
+    }
+    /* Flights: once the hurt's knockback has begun, aim it and give it the barrel's speed. */
+    for (t = 0; (t < cc_number_of_players) && (t < 4); t++) {
+        SsThrow *th = &ss_throw[t];
+        Actor *tp = ss_carry_actor(t);
+        if ((th->stage < 2) || (tp == NULL)) {
+            if (tp == NULL) {
+                th->stage = 0;
+            }
+            continue;
+        }
+        th->age++;
+        if (th->stage == 2) {
+            u8 hurt = (tp->control_state == SS_CS_HURT) || (tp->control_state == SS_CS_HURT_DEEP);
+            if (hurt || (th->age > SS_CARRY_FLY_WAIT)) {
+                if (!hurt) {
+                    /* The hurt was refused (806CA1B4 drops a repeat hit from the same attacker
+                     * animation): the throw still goes, just without the hit. */
+                    tp->y_velocity = th->vy;
+                }
+                tp->unkEE = th->angle;
+                tp->y_rotation = (th->angle + 0x800) & 0xFFF;
+                tp->unkB8 = (f32)th->forward;
+                recomp_printf("[SS] t=0 m=%d np=%d p=%d ev=carry what=fly hurt=%d cs=%d speed=%d vy=%d\n",
+                    (int)current_map, (int)cc_number_of_players, (int)t, (int)hurt,
+                    (int)tp->control_state, (int)tp->unkB8, (int)tp->y_velocity);
+                th->stage = 3;
+                th->age = 0;
+            }
+        } else if (((th->age > 3) && (tp->unk6A & 1)) || (th->age > 200)) {
+            f32 dx = tp->x_position - th->x0;
+            f32 dz = tp->z_position - th->z0;
+            s32 d = 0;
+            f32 d2 = (dx * dx) + (dz * dz);
+            while (((f32)((d + 1) * (d + 1))) <= d2) {
+                d++;
+            }
+            recomp_printf("[SS] t=0 m=%d np=%d p=%d ev=carry what=land dist=%d frames=%d cs=%d\n",
+                (int)current_map, (int)cc_number_of_players, (int)t, (int)d, (int)th->age,
+                (int)tp->control_state);
+            if (th->capped) {
+                tp->PaaD->unk38 = th->cap0;
+                th->capped = 0;
+            }
+            th->stage = 0;
+        }
+    }
+    /* Offers: what a barrel does for a Kong facing it, one Kong to another. */
+    if (!ss_adventure_splitscreen()) {
+        return;
+    }
+    for (c = 0; (c < cc_number_of_players) && (c < 4); c++) {
+        Actor *cp = ss_carry_actor(c);
+        s32 best = -1;
+        f32 best_d2 = SS_CARRY_REACH * SS_CARRY_REACH;
+        if ((cp == NULL) || !ss_carry_free(c, cp)) {
+            ss_carry_offered[c] = -1;
+            continue;
+        }
+        for (t = 0; (t < cc_number_of_players) && (t < 4); t++) {
+            Actor *tp = ss_carry_actor(t);
+            f32 dx, dy, dz, d2;
+            s32 diff;
+            if ((t == c) || (tp == NULL) || !ss_carry_free(t, tp)) {
+                continue;
+            }
+            dx = tp->x_position - cp->x_position;
+            dy = tp->y_position - cp->y_position;
+            dz = tp->z_position - cp->z_position;
+            d2 = (dx * dx) + (dz * dz);
+            if ((d2 >= best_d2) || (dy > SS_CARRY_DY) || (dy < -SS_CARRY_DY)) {
+                continue;
+            }
+            diff = (func_global_asm_80665DE0(tp->x_position, tp->z_position, cp->x_position, cp->z_position) -
+                    cp->y_rotation) & 0xFFF;
+            if (diff > 0x800) {
+                diff = 0x1000 - diff;
+            }
+            if (diff >= SS_CARRY_CONE) {
+                continue;
+            }
+            best = t;
+            best_d2 = d2;
+        }
+        if (best >= 0) {
+            func_global_asm_80679200(cp, ss_carry_actor(best), 0x1000, 0, 0, NULL);
+            if (ss_carry_offered[c] != best) {
+                recomp_printf("[SS] t=0 m=%d np=%d p=%d ev=carry what=offer to=%d\n",
+                    (int)current_map, (int)cc_number_of_players, (int)c, (int)best);
+            }
+        }
+        ss_carry_offered[c] = (s8)best;
+    }
+}
+
+/* GlobalASMStruct27 (code_7CA80.c:981), the throw message's payload. */
+typedef struct {
+    s16 unk0;
+    s16 unk2;
+    f32 unk4;
+    s16 unk8;
+    s16 unkA;
+} GlobalASMStruct27;
+
+#define malloc _malloc  /* the game's allocator is _malloc in this build's symbols */
+
+/* @recomp: Splitscreen - Kongs carry Kongs (2026-12-20): note a throw of a player, see
+ * ss_carry_frame above. Body verbatim from code_7CA80.c:1070-1078 (matched, 0x68 bytes). */
+RECOMP_PATCH void func_global_asm_8067A784(Actor *arg0, Actor *arg1, s16 arg2, f32 arg3, s16 arg4) {
+    GlobalASMStruct27 *temp_v0;
+
+    /* SS-INSTR BEGIN */
+    ss_carry_note_throw(arg0, arg1, arg2, arg3, arg4);
+    /* SS-INSTR END */
+    temp_v0 = malloc(sizeof(GlobalASMStruct27));
+    temp_v0->unk0 = arg2;
+    temp_v0->unk4 = arg3;
+    temp_v0->unk8 = arg4;
+    func_global_asm_80679200(arg1, arg0, 0x4000, 0, 1, temp_v0);
+}
+
+/* The knockback's speed is not unkB8: cs 0x31's handler, below, rewrites PaaD->unk4 =
+ * D_8075305C[k] (140) every frame of progress 0, and the movement (806CC8B8) runs on that. A
+ * thrown Kong's flight measured 2026-12-20 with unkB8 set to 240 once: unkB8 read 140 again the
+ * next frame and the Kong covered 3.6 units a frame, 31 units in 19 frames. So a thrown Kong's
+ * speed is put in there instead, for as long as its throw is in flight. The heading (unkA = unkEE)
+ * stays the game's: the same run showed unkEE turned by the walls, which is how a hurt Kong slides
+ * along them rather than into them. */
+static void ss_carry_knock_speed(f32 *speed) {
+    s32 t = ss_carry_index(gCurrentActorPointer);
+    SsThrow *th;
+    if ((t < 0) || (ss_throw[t].stage < 2)) {
+        return;
+    }
+    th = &ss_throw[t];
+    *speed = (f32)th->forward;
+    /* ...and the steering (806CCC54 -> 806CD424) clamps unkB8 to PaaD->unk38, a top speed the hurt
+     * never sets: it keeps the one its last ordinary state left (806D024C and the like), DK's 140
+     * here. So that is raised too for the flight, and put back on landing (ss_carry_frame). Measured
+     * the same day with unk4 at 240 and the cap untouched: unkB8 stayed at 140. */
+    if (!th->capped) {
+        th->cap0 = extra_player_info_pointer->unk38;
+        th->capped = 1;
+    }
+    if (extra_player_info_pointer->unk38 < *speed) {
+        extra_player_info_pointer->unk38 = *speed;
+    }
+}
+
+extern f32 D_global_asm_8075305C[];
+extern s16 D_global_asm_807FD584;
+extern s32 handleInputsForControlState(s32 arg0);
+extern void func_global_asm_806DF494(s16 *arg0, s16 arg1, s16 arg2);
+extern void func_global_asm_806CFF9C(Actor *arg0);
+extern void func_global_asm_806CC8B8(void);
+
+/* @recomp: Splitscreen - Kongs carry Kongs (2026-12-20): a thrown Kong's knockback runs at its
+ * thrower's barrel speed, see ss_carry_knock_speed above. cs 0x31's handler (the state table at
+ * 0x80750B50 holds 806D6F64 for it, read at runtime the same day). Body verbatim from
+ * code_D78D0.c:1475-1497 (matched, 0x134 bytes). */
+RECOMP_PATCH void func_global_asm_806D6F64(void) {
+    setAction(0x3C, NULL, cc_player_index);
+    gCurrentActorPointer->unk64 |= 0x200;
+    switch (gCurrentActorPointer->control_state_progress) {
+        case 0:
+            handleInputsForControlState(3);
+            extra_player_info_pointer->unk4 = D_global_asm_8075305C[D_global_asm_807FD584];
+            /* SS-INSTR BEGIN */
+            ss_carry_knock_speed(&extra_player_info_pointer->unk4);
+            /* SS-INSTR END */
+            extra_player_info_pointer->unkA = gCurrentActorPointer->unkEE;
+            func_global_asm_806DF494(&gCurrentActorPointer->y_rotation, ((gCurrentActorPointer->unkEE + 0x800) & 0xFFF), extra_player_info_pointer->unk48 << 1);
+            break;
+        case 1:
+            handleInputsForControlState(3);
+            extra_player_info_pointer->unk4 = 0.0f;
+            gCurrentActorPointer->unkB8 = 0.0f;
+            break;
+        case 2:
+            func_global_asm_806CFF9C(gCurrentActorPointer);
+            break;
+    }
+    func_global_asm_806CC8B8();
+    renderActor(gCurrentActorPointer, 0);
 }
 #undef malloc
 

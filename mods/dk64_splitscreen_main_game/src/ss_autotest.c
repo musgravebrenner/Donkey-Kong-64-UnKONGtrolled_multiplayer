@@ -97,6 +97,9 @@ static s32 sc_coop_smoke(u32 f);
 static s32 sc_coop_warp(u32 f);
 static s32 sc_coop_arrival_health(u32 f);
 static s32 sc_coop_friendly_fire(u32 f);
+static s32 sc_coop_kong_carry(u32 f);
+static s32 sc_rambi_wall(u32 f);
+static s32 sc_coop_tree_climb(u32 f);
 static s32 sc_coop_bananaport(u32 f);
 static s32 sc_coop_bananaport_stacked(u32 f);
 static s32 sc_coop_bananaport_shared(u32 f);
@@ -149,6 +152,9 @@ static const AtScenario s_scenarios[] = {
     { "coop_smoke", sc_coop_smoke, "boot into Adventure co-op: every player spawns as a distinct Kong, and each pad moves only its own Kong" },
     { "coop_warp", sc_coop_warp, "transition DK Isles -> Jungle Japes: everyone arrives together, then coop_smoke's checks again on Japes" },
     { "coop_friendly_fire", sc_coop_friendly_fire, "player 2 stands facing player 1: standing there does no harm, but player 2's punch (B) costs player 1 health" },
+    { "rambi_wall", sc_rambi_wall, "Japes: player 1 becomes Rambi at the crate and faces the wall that still stands on the user's save: B alone (a headbutt) leaves it, Z+B (the charge) breaks it" },
+    { "coop_tree_climb", sc_coop_tree_climb, "DK Isles: player 1 grabs a tree and climbs it while player 2 jumps: player 1 keeps climbing (no re-grab, which stalled climbs in the user's session)" },
+    { "coop_kong_carry", sc_coop_kong_carry, "player 1 lifts the standing player 2 with B (not while player 2 walks), carries them overhead, and throws them: knockback, one hit, about a barrel throw's distance; twice" },
     { "coop_arrival_health", sc_coop_arrival_health, "every player has full health after arriving on DK Isles (player 1 lost a segment in 2P, 2026-12-13)" },
     { "coop_bananaport", sc_coop_bananaport, "each player in turn crouches on the DK Isles bananaport next to the arrival point: that player, and only that player, warps to the partner pad" },
     { "coop_bananaport_stacked", sc_coop_bananaport_stacked, "coop_bananaport, but each player stays on the arrival pad while the next one warps (players waiting for each other)" },
@@ -616,7 +622,11 @@ static s32 sc_coop_arrival_health(u32 f) {
  * checks whether that swallows a deliberate punch too: player 2 is placed FF_GAP units from player
  * 1, facing them; FF_IDLE ticks of standing there must cost nothing; then player 2 taps B and
  * player 1 must lose health within FF_HIT_LIMIT ticks. Placement is setup (the stick is
- * camera-relative); "attacker_attacked" proves the press was taken. */
+ * camera-relative); "attacker_attacked" proves the press was taken.
+ * Since Kongs carry Kongs (2026-12-20, coop_kong_carry), B between two standing Kongs lifts
+ * instead of punching. A frozen Kong (SS_PAUSE_FREEZE_BIT, as in the pause menu) is never offered
+ * for lifting, so player 1 carries that bit for the punch: the punch path - and the fork's
+ * Kong-on-Kong hit filter it exists to check - is what is tested here. */
 #define FF_GAP 30.0f             /* units between the Kongs: inside a punch's reach */
 #define FF_IDLE 45               /* ticks standing face to face before the punch */
 #define FF_HIT_LIMIT 60          /* ticks from the press for the hurt to land */
@@ -671,6 +681,7 @@ static s32 sc_coop_friendly_fire(u32 f) {
             s_ff_hp0 = D_global_asm_807FC950[0].health;
             s_ff_cs0 = a->control_state;
             s_ff_attacked = 0;
+            v->PaaD->unk1F4 |= 0x20; /* no lift: see above */
             at_prefix(1);
             recomp_printf(" what=note punch gap=%d hp=%d cs=%d\n",
                           at_isqrt(at_planar_dist2(v->x_position, v->z_position, a->x_position, a->z_position)),
@@ -688,13 +699,296 @@ static s32 sc_coop_friendly_fire(u32 f) {
                 recomp_printf(" what=note attack_state=%d t=%d\n", (int)a->control_state, (int)s_ff_t);
             }
             if (D_global_asm_807FC950[0].health < s_ff_hp0) {
+                v->PaaD->unk1F4 &= ~0x20;
                 at_check(1, "attacker_attacked", s_ff_attacked != 0, s_ff_attacked, 1);
                 at_check(0, "punch_hurts", 1, (s32)s_ff_t, FF_HIT_LIMIT);
                 return 1;
             }
             if (s_ff_t > FF_HIT_LIMIT) {
+                v->PaaD->unk1F4 &= ~0x20;
                 at_check(1, "attacker_attacked", s_ff_attacked != 0, s_ff_attacked, 1);
                 at_check(0, "punch_hurts", 0, D_global_asm_807FC950[0].health, s_ff_hp0);
+                return 1;
+            }
+            return 0;
+    }
+    return 1;
+}
+
+/* ---- scenario: coop_kong_carry ------------------------------------------ */
+/* Kongs carry Kongs (user, 2026-12-20): with both Kongs standing still, B lifts the other Kong
+ * the way a small barrel is lifted, carries it overhead, and B again throws it as far as a
+ * barrel, hurting it with the knockback animation. The engine half is ss_carry_frame
+ * (patches_ui.c). Player 1 carries, player 2 is carried, on open ground at player 1's arrival
+ * point; player 2 is placed KC_GAP in front and player 1 is turned to face them (the stick is
+ * camera-relative, so placement is setup). Four rounds:
+ *   0  player 2 walks (stick held) while player 1 presses B: no lift - "standing still" is the
+ *      user's condition;
+ *   1  lift, carry KC_CARRY_TICKS, throw;
+ *   2  the same again: the game drops a repeat hit from the same attacker animation (806CA1B4),
+ *      so a second throw must still hurt;
+ *   3  both face each other and press B on the same tick: each is offered the other, so both
+ *      start a lift. Exactly one may end up carrying (ss_carry_check_lifts: player 1, the lower
+ *      number), never both, and that carrier's throw must still land. */
+#define KC_GAP 32.0f             /* inside SS_CARRY_REACH (40); at 25 the target lands on the carrier's head and bounces (cs 0x30) forever */
+#define KC_DIR_X 0.0f            /* the way player 2 is placed, so the way the throw goes: north */
+#define KC_DIR_Z 1.0f            /* (+z). The arrival point sits between walls about 90 units    */
+                                 /* apart in x (x ~2755 and ~2845, measured 2026-12-20 from the  */
+                                 /* wall-contact flag unkFC): throws east and west hit them and  */
+                                 /* slid along them, a slide north ran 100+ units clear.         */
+#define KC_SETTLE_LIMIT 240      /* ticks for both Kongs to stand still */
+#define KC_LIFT_LIMIT 90         /* ticks from the press to carrying */
+#define KC_CARRY_TICKS 60
+#define KC_FLIGHT_LIMIT 150      /* ticks from the throw to landing */
+#define KC_WALK_WATCH 45
+#define KC_MIN_DIST 150          /* units from DK to the landing: 183 measured 2026-12-20; at the hurt's own speed (the 806D6F64 patch missing) a straight flight comes to ~104 */
+#define KC_CS_IDLE 0x0C
+#define KC_CS_LIFT 0x47
+#define KC_CS_THROW 0x4B
+
+static s32 s_kc_step;
+static s32 s_kc_round;
+static u32 s_kc_t;
+static s32 s_kc_hp0;
+static s32 s_kc_lifted;
+static s32 s_kc_threw;
+static s32 s_kc_hurt_cs;
+static s32 s_kc_losses;
+static f32 s_kc_cx, s_kc_cz;
+static f32 s_kc_min_dy, s_kc_max_gap2, s_kc_max_shove2;
+static s32 s_kc_both;            /* round 3: ticks on which each Kong held the other */
+static s32 s_kc_hp_full;         /* player 2's health before round 0 */
+static Actor *s_kc_mc, *s_kc_mt; /* round 3: the carrier and the carried */
+
+static void at_kc_aim(Actor *c, Actor *t) {
+    c->y_rotation = func_global_asm_80665DE0(t->x_position, t->z_position, c->x_position, c->z_position);
+    c->unkEE = c->y_rotation;
+}
+
+static s32 sc_coop_kong_carry(u32 f) {
+    Actor *c = at_player(0);
+    Actor *t = at_player(1);
+    s32 hp;
+    if (s_players < 2) {
+        at_prefix(-1);
+        recomp_printf(" what=note single_player=1 nothing_to_test=1\n");
+        return 1;
+    }
+    if (c == NULL || t == NULL) {
+        at_check(-1, "players_present", 0, (c != NULL) + (t != NULL), 2);
+        return 1;
+    }
+    if (f == 0) {
+        s_kc_step = 0;
+        s_kc_round = 0;
+        s_kc_t = 0;
+    }
+    at_pads_neutral();
+    s_kc_t++;
+    hp = D_global_asm_807FC950[1].health;
+    switch (s_kc_step) {
+        case 0:
+            /* Both standing before player 2 is moved: placed mid-walk, its momentum carried it on
+             * into player 1 and up onto their head, where a Kong bounces for good (cs 0x30,
+             * 806ECE2C; seen 2026-12-20 after round 0's walk). Step 1 reports it if they never do. */
+            if (((c->control_state != KC_CS_IDLE) || (t->control_state != KC_CS_IDLE)) && (s_kc_t < KC_SETTLE_LIMIT)) {
+                return 0;
+            }
+            if (s_kc_round == 3) {
+                /* Rounds 0-2 cost player 2 three segments (the punch, two throws): a fourth would
+                 * kill them, and a death is not what round 3 is about. */
+                D_global_asm_807FC950[0].health = s_kc_hp_full;
+                D_global_asm_807FC950[1].health = s_kc_hp_full;
+            }
+            at_place(t, c->x_position + (KC_DIR_X * KC_GAP), c->y_position + 8.0f, c->z_position + (KC_DIR_Z * KC_GAP));
+            t->unkB8 = 0.0f;
+            at_kc_aim(c, t);
+            s_kc_step = 1;
+            s_kc_t = 0;
+            return 0;
+        case 1:
+            if (s_kc_round == 3) {
+                at_kc_aim(t, c);
+            }
+            if (s_kc_t < 20) {
+                at_kc_aim(c, t);
+                return 0;
+            }
+            if ((c->control_state != KC_CS_IDLE) || (t->control_state != KC_CS_IDLE)) {
+                if (s_kc_t > KC_SETTLE_LIMIT) {
+                    at_check(-1, "both_standing", 0, c->control_state * 256 + t->control_state, KC_CS_IDLE);
+                    return 1;
+                }
+                at_kc_aim(c, t);
+                return 0;
+            }
+            at_kc_aim(c, t);
+            s_kc_hp0 = hp;
+            s_kc_lifted = 0;
+            s_kc_threw = 0;
+            s_kc_hurt_cs = 0;
+            s_kc_losses = 0;
+            at_prefix(0);
+            recomp_printf(" what=note round=%d gap=%d hp=%d\n", (int)s_kc_round,
+                          at_isqrt(at_planar_dist2(c->x_position, c->z_position, t->x_position, t->z_position)),
+                          (int)hp);
+            if (s_kc_round == 0) {
+                s_kc_hp_full = hp;
+            }
+            s_kc_both = 0;
+            s_kc_mc = NULL;
+            s_kc_mt = NULL;
+            s_kc_step = (s_kc_round == 0) ? 10 : (s_kc_round == 3) ? 20 : 2;
+            s_kc_t = 0;
+            return 0;
+        case 10:
+            /* Player 2 walks; player 1 presses B a few ticks in, while they are still in reach. */
+            at_pad(1, 0, 0, 80);
+            if ((s_kc_t >= 6) && (s_kc_t <= 9)) {
+                at_pad(0, B_BUTTON, 0, 0);
+            }
+            if (s_kc_t == 6) {
+                at_prefix(1);
+                recomp_printf(" what=note walking cs=%d gap=%d\n", (int)t->control_state,
+                              at_isqrt(at_planar_dist2(c->x_position, c->z_position, t->x_position, t->z_position)));
+            }
+            if ((c->control_state == KC_CS_LIFT) || (c->PaaD->unk1AC != NULL)) {
+                s_kc_lifted = 1;
+            }
+            if (s_kc_t < KC_WALK_WATCH) {
+                return 0;
+            }
+            at_check(0, "no_lift_while_target_walks", !s_kc_lifted, s_kc_lifted, 0);
+            s_kc_round = 1;
+            s_kc_step = 0;
+            s_kc_t = 0;
+            return 0;
+        case 2:
+            if (s_kc_t <= 3) {
+                at_pad(0, B_BUTTON, 0, 0);
+            }
+            if (c->control_state == KC_CS_LIFT) {
+                s_kc_lifted = 1;
+            }
+            if (c->PaaD->unk1AC == t) {
+                at_check(0, "lift_animation", s_kc_lifted, s_kc_lifted, 1);
+                at_prefix(0);
+                recomp_printf(" what=note carrying t=%d cs=%d\n", (int)s_kc_t, (int)c->control_state);
+                s_kc_cx = c->x_position;
+                s_kc_cz = c->z_position;
+                s_kc_min_dy = 10000.0f;
+                s_kc_max_gap2 = 0.0f;
+                s_kc_max_shove2 = 0.0f;
+                s_kc_step = 3;
+                s_kc_t = 0;
+                return 0;
+            }
+            if (s_kc_t > KC_LIFT_LIMIT) {
+                at_check(0, "carrier_lifts", 0, c->control_state, KC_CS_LIFT);
+                return 1;
+            }
+            return 0;
+        case 3:
+            if (c->PaaD->unk1AC != t) {
+                s_kc_losses++;
+            } else if (s_kc_t > 10) {
+                f32 dy = t->y_position - c->y_position;
+                f32 g2 = at_planar_dist2(c->x_position, c->z_position, t->x_position, t->z_position);
+                f32 s2 = at_planar_dist2(c->x_position, c->z_position, s_kc_cx, s_kc_cz);
+                if (dy < s_kc_min_dy) {
+                    s_kc_min_dy = dy;
+                }
+                if (g2 > s_kc_max_gap2) {
+                    s_kc_max_gap2 = g2;
+                }
+                if (s2 > s_kc_max_shove2) {
+                    s_kc_max_shove2 = s2;
+                }
+            }
+            if (s_kc_t < KC_CARRY_TICKS) {
+                return 0;
+            }
+            at_check(0, "still_carried", s_kc_losses == 0, s_kc_losses, 0);
+            at_check(1, "carried_overhead", s_kc_min_dy >= 20.0f, (s32)s_kc_min_dy, 20);
+            at_check(1, "carried_follows", s_kc_max_gap2 <= 30.0f * 30.0f, at_isqrt(s_kc_max_gap2), 30);
+            at_check(0, "carrier_not_shoved", s_kc_max_shove2 <= 15.0f * 15.0f, at_isqrt(s_kc_max_shove2), 15);
+            at_check(1, "no_harm_while_carried", hp == s_kc_hp0, hp, s_kc_hp0);
+            s_kc_cx = c->x_position;
+            s_kc_cz = c->z_position;
+            s_kc_step = 4;
+            s_kc_t = 0;
+            return 0;
+        case 4:
+            if (s_kc_t <= 3) {
+                at_pad(0, B_BUTTON, 0, 0);
+            }
+            if (c->control_state == KC_CS_THROW) {
+                s_kc_threw = 1;
+            }
+            if ((t->control_state == 0x31) || (t->control_state == 0x37)) {
+                s_kc_hurt_cs = t->control_state;
+            }
+            if (((s_kc_t > 8) && (t->unk6A & 1) && (c->PaaD->unk1AC != t)) || (s_kc_t > KC_FLIGHT_LIMIT)) {
+                s32 d = at_isqrt(at_planar_dist2(s_kc_cx, s_kc_cz, t->x_position, t->z_position));
+                at_prefix(1);
+                recomp_printf(" what=note landed round=%d t=%d dist=%d dx=%d dz=%d cs=%d hp=%d\n",
+                              (int)s_kc_round, (int)s_kc_t, (int)d, (int)(t->x_position - s_kc_cx),
+                              (int)(t->z_position - s_kc_cz), (int)t->control_state, (int)hp);
+                at_check(0, "carrier_threw", s_kc_threw, s_kc_threw, 1);
+                at_check(1, "thrown_knockback", s_kc_hurt_cs != 0, s_kc_hurt_cs, 0x31);
+                at_check(1, "thrown_hurt", hp < s_kc_hp0, hp, s_kc_hp0);
+                at_check(1, "thrown_distance", d >= KC_MIN_DIST, d, KC_MIN_DIST);
+                {
+                    s32 fw = (s32)(((t->x_position - s_kc_cx) * KC_DIR_X) + ((t->z_position - s_kc_cz) * KC_DIR_Z));
+                    at_check(1, "thrown_forward", fw > 0, fw, 0);
+                }
+                if (s_kc_round >= 2) {
+                    s_kc_round = 3;
+                    s_kc_step = 0;
+                    s_kc_t = 0;
+                    return 0;
+                }
+                s_kc_round++;
+                s_kc_step = 0;
+                s_kc_t = 0;
+            }
+            return 0;
+        case 20:
+            /* Both press B together, then wait out the lift. */
+            if (s_kc_t <= 3) {
+                at_pad(0, B_BUTTON, 0, 0);
+                at_pad(1, B_BUTTON, 0, 0);
+            }
+            {
+                s32 c_holds = (c->PaaD->unk1AC == t);
+                s32 t_holds = (t->PaaD->unk1AC == c);
+                if (c_holds && t_holds) {
+                    s_kc_both++;
+                }
+                if (s_kc_t < KC_LIFT_LIMIT) {
+                    return 0;
+                }
+                at_prefix(0);
+                recomp_printf(" what=note mutual c_cs=%d t_cs=%d c_holds=%d t_holds=%d\n", (int)c->control_state,
+                              (int)t->control_state, (int)c_holds, (int)t_holds);
+                at_check(0, "mutual_never_both", s_kc_both == 0, s_kc_both, 0);
+                at_check(0, "mutual_one_carrier", c_holds != t_holds, (c_holds * 2) + t_holds, 2);
+                if (c_holds == t_holds) {
+                    return 1;
+                }
+                s_kc_mc = c_holds ? c : t;
+                s_kc_mt = c_holds ? t : c;
+                s_kc_step = 21;
+                s_kc_t = 0;
+            }
+            return 0;
+        case 21:
+            /* The carrier throws: the Kong must come down free. */
+            if (s_kc_t <= 3) {
+                at_pad((s_kc_mc == c) ? 0 : 1, B_BUTTON, 0, 0);
+            }
+            if (((s_kc_t > 8) && (s_kc_mt->unk6A & 1) && (s_kc_mc->PaaD->unk1AC != s_kc_mt)) || (s_kc_t > KC_FLIGHT_LIMIT)) {
+                at_check(1, "mutual_throw_lands", s_kc_t <= KC_FLIGHT_LIMIT, (s32)s_kc_t, KC_FLIGHT_LIMIT);
                 return 1;
             }
             return 0;
@@ -1510,6 +1804,562 @@ static Actor *at_find_actor(s32 type) {
         }
     }
     return NULL;
+}
+
+/* ---- scenario: rambi_wall --------------------------------------------- */
+/* User, 2026-12-20: "you can't break rhino walls as either player now". Their session log put
+ * the Rambi crate at (1708, 294, 4414) on Japes (player 2 turned into Rambi there) and both
+ * Rambis charged (cs 0x29) over and over at (1650-1700, 4250-4300), right beside it, and at
+ * (1200, 3300).
+ *
+ * What the first runs of this found (script dump, ev=test what=propblock): the walls beside the
+ * crate are props 53 and 54 (type 129); their break block wants any player in cs 0x29 or 0x2F
+ * (condition 0x17, every player) and a type-8 hit on the prop (0x18), and both were already
+ * broken on the user's save (permanent flags 14/15, state 20 from the first frame). The one at
+ * (1212, 3347) is prop 237 (type 27), still standing; its break block wants cs 0x2F only. Rambi's
+ * B (806E41EC, current_character_index 6) is cs 0x29, a headbutt, unless Z is held
+ * (unk2A & 0x2000): then cs 0x2F, the charge. Every press in the user's session was B alone.
+ *
+ * So: player 1 drops onto the crate and becomes Rambi, is put north-east of that wall (the way
+ * the user came), and steers at it with the camera-relative stick: first with B alone (the wall
+ * must stand: that is the game, not a bug), then holding Z (the charge must break it). The prop
+ * scripts near the crate and the wall are dumped, and their script variables (unk48[], what
+ * condition 1 tests) are logged when they change. */
+#define RW_CRATE_X 1708.0f
+#define RW_CRATE_Y 294.0f
+#define RW_CRATE_Z 4414.0f
+#define RW_WALL_X 1212.0f        /* prop 237, the wall still standing on the user's save */
+#define RW_WALL_Z 3347.0f
+#define RW_START_X 1342.0f       /* south-east of it, on the user's own approach (t=20223 in their log) */
+#define RW_START_Y 280.0f
+#define RW_START_Z 3251.0f
+#define RW_SETTLE 30             /* ticks after a placement before steering: the camera catches up */
+#define RW_HEADBUTT_TICKS 200
+#define RW_NEAR 500.0f
+#define RW_MAX_PROPS 24
+#define RW_ARRIVE_LIMIT 2400
+#define RW_TRANSFORM_LIMIT 400
+#define RW_CHARGE_TICKS 420
+
+extern f32 func_global_asm_80612794(s16 arg0); /* sine, 4096 a turn */
+extern Actor *gPlayerPointer;
+extern f32 func_global_asm_80612790(s16 arg0); /* cosine */
+
+static s32 s_rw_step;
+static u32 s_rw_t;
+static s32 s_rw_streak;
+static s32 s_rw_sign;
+static s32 s_rw_n;
+static s16 s_rw_idx[RW_MAX_PROPS];
+static u8 s_rw_var0[RW_MAX_PROPS][3];
+static s32 s_rw_changed;
+static s32 s_rw_charges;
+static s32 s_rw_last_cs;
+static s32 s_rw_wall;            /* the wall's index in the prop array, or -1 */
+static s32 s_rw_saw_2f;
+static s32 s_rw_lift_done;       /* 2P+: the "a Kong does not lift Rambi" step has run */
+static s32 s_rw_saw_lift;
+static s32 s_rw_saw_move;
+
+/* A long-distance at_place. at_place alone is fine for a hop, but the first run of this scenario
+ * put Rambi 1000 units from the crate and the next state record had it back beside the crate:
+ * the previous position (unk88/8C/90, saved by 80678BBC at every pre-update) still said "crate",
+ * and the swept collision between the two walked it back through the walls in between. */
+static void at_rw_place(Actor *a, f32 x, f32 y, f32 z) {
+    at_place(a, x, y, z);
+    a->unk88 = x;
+    a->unk8C = y;
+    a->unk90 = z;
+    a->unkB8 = 0.0f;
+    a->y_rotation = func_global_asm_80665DE0(RW_WALL_X, RW_WALL_Z, x, z);
+    a->unkEE = a->y_rotation;
+}
+
+static void at_place_facing(Actor *a, f32 x, f32 y, f32 z, f32 fx, f32 fz); /* with coop_tree_climb */
+
+/* Camera-relative stick toward (tx, tz) for player p: the stick's "up" is the camera's view
+ * direction (eye -> player); sign picks which way stick x turns, found by trial. */
+static void at_steer(s32 p, Actor *a, f32 tx, f32 tz, s32 sign, u32 buttons) {
+    s16 want = func_global_asm_80665DE0(tx, tz, a->x_position, a->z_position);
+    s16 cam = func_global_asm_80665DE0(a->x_position, a->z_position, character_change_array[p].look_at_eye_x,
+                                        character_change_array[p].look_at_eye_z);
+    s16 rel = (s16)(((want - cam) * sign) & 0xFFF);
+    at_pad(p, buttons, (s32)(func_global_asm_80612794(rel) * 100.0f), (s32)(func_global_asm_80612790(rel) * 100.0f));
+}
+
+static void at_rw_dump(void) {
+    s32 i, n = D_global_asm_80747D70;
+    s_rw_n = 0;
+    for (i = 0; (i < n) && (s_rw_n < RW_MAX_PROPS); i++) {
+        Prop *p = &D_global_asm_807F6000[i];
+        Prop_ScriptData *s = p->unk7C;
+        u8 *blk;
+        s32 bi = 0, guard = 0;
+        if ((s == NULL) || ((at_planar_dist2(p->x_position, p->z_position, RW_CRATE_X, RW_CRATE_Z) > RW_NEAR * RW_NEAR) &&
+                            (at_planar_dist2(p->x_position, p->z_position, 1200.0f, 3300.0f) > 400.0f * 400.0f))) {
+            continue;
+        }
+        if ((p->object_type == 27) && (at_planar_dist2(p->x_position, p->z_position, RW_WALL_X, RW_WALL_Z) < 50.0f * 50.0f)) {
+            s_rw_wall = i;
+        }
+        s_rw_idx[s_rw_n] = (s16)i;
+        s_rw_var0[s_rw_n][0] = s->unk48[0];
+        s_rw_var0[s_rw_n][1] = s->unk48[1];
+        s_rw_var0[s_rw_n][2] = s->unk48[2];
+        s_rw_n++;
+        at_prefix(-1);
+        recomp_printf(" what=prop idx=%d type=%d xyz=%d,%d,%d vars=%d,%d,%d\n", (int)i, (int)p->object_type,
+                      (int)p->x_position, (int)p->y_position, (int)p->z_position, (int)s->unk48[0],
+                      (int)s->unk48[1], (int)s->unk48[2]);
+        blk = (u8 *)s->unkA0;
+        while ((blk != NULL) && (guard++ < 24)) {
+            u8 cc = blk[0], ec = blk[0x2A];
+            s32 k;
+            at_prefix(-1);
+            recomp_printf(" what=propblock idx=%d block=%d if=", (int)i, (int)bi++);
+            for (k = 0; (k < cc) && (k < 5); k++) {
+                s16 *c = (s16 *)(blk + 2 + (8 * k));
+                recomp_printf("%s%d:%d:%d:%d", k ? "," : "", (int)(u16)c[0], (int)c[1], (int)c[2], (int)c[3]);
+            }
+            recomp_printf(" do=");
+            for (k = 0; (k < ec) && (k < 4); k++) {
+                s16 *c = (s16 *)(blk + 0x2C + (8 * k));
+                recomp_printf("%s%d:%d:%d:%d", k ? "," : "", (int)(u16)c[0], (int)c[1], (int)c[2], (int)c[3]);
+            }
+            recomp_printf("\n");
+            blk = *(u8 **)(blk + 0x4C);
+        }
+    }
+}
+
+/* Any watched prop whose script variables moved since the dump, logged once each. */
+static void at_rw_watch(void) {
+    s32 k;
+    for (k = 0; k < s_rw_n; k++) {
+        Prop *p = &D_global_asm_807F6000[s_rw_idx[k]];
+        Prop_ScriptData *s = p->unk7C;
+        if (s == NULL) {
+            continue;
+        }
+        if ((s->unk48[0] != s_rw_var0[k][0]) || (s->unk48[1] != s_rw_var0[k][1]) || (s->unk48[2] != s_rw_var0[k][2])) {
+            at_prefix(-1);
+            recomp_printf(" what=propvars idx=%d from=%d,%d,%d to=%d,%d,%d\n", (int)s_rw_idx[k], (int)s_rw_var0[k][0],
+                          (int)s_rw_var0[k][1], (int)s_rw_var0[k][2], (int)s->unk48[0], (int)s->unk48[1],
+                          (int)s->unk48[2]);
+            s_rw_var0[k][0] = s->unk48[0];
+            s_rw_var0[k][1] = s->unk48[1];
+            s_rw_var0[k][2] = s->unk48[2];
+            s_rw_changed++;
+        }
+    }
+}
+
+static s32 sc_rambi_wall(u32 f) {
+    Actor *me;
+    s32 i;
+    if (f == 0) {
+        s_rw_step = 0;
+        s_rw_t = 0;
+        s_rw_streak = 0;
+        s_rw_sign = 1;
+        s_rw_changed = 0;
+        s_rw_charges = 0;
+        s_rw_last_cs = -1;
+        s_rw_wall = -1;
+        s_rw_saw_2f = 0;
+        s_rw_lift_done = 0;
+        s_rw_saw_lift = 0;
+        s_rw_saw_move = 0;
+    }
+    at_pads_neutral();
+    s_rw_t++;
+    me = at_player(0);
+    switch (s_rw_step) {
+        case 0:
+            func_global_asm_805FF378(MAP_JAPES, 0);
+            s_rw_step = 1;
+            s_rw_t = 0;
+            return 0;
+        case 1:
+            if ((current_map == MAP_JAPES) && at_gameplay_ready(s_players)) {
+                if (++s_rw_streak >= 60) {
+                    Actor *crate = at_find_actor(ACTOR_RAMBI_CRATE);
+                    at_prefix(-1);
+                    recomp_printf(" what=note crate=%d xyz=%d,%d,%d props=%d\n", crate != NULL,
+                                  crate ? (int)crate->x_position : 0, crate ? (int)crate->y_position : 0,
+                                  crate ? (int)crate->z_position : 0, (int)D_global_asm_80747D70);
+                    at_rw_dump();
+                    if (crate != NULL) {
+                        at_place(me, crate->x_position, crate->y_position + 40.0f, crate->z_position);
+                    } else {
+                        at_place(me, RW_CRATE_X, RW_CRATE_Y + 40.0f, RW_CRATE_Z);
+                    }
+                    s_rw_step = 2;
+                    s_rw_t = 0;
+                }
+            } else {
+                s_rw_streak = 0;
+            }
+            if (s_rw_t > RW_ARRIVE_LIMIT) {
+                at_check(-1, "arrived", 0, current_map, MAP_JAPES);
+                return 1;
+            }
+            return 0;
+        case 2:
+            at_rw_watch();
+            if (me->unk58 == ACTOR_RAMBI) {
+                at_check(0, "became_rambi", 1, (s32)s_rw_t, RW_TRANSFORM_LIMIT);
+                s_rw_step = 3;
+                s_rw_t = 0;
+                return 0;
+            }
+            if (s_rw_t > RW_TRANSFORM_LIMIT) {
+                at_check(0, "became_rambi", 0, me->unk58, ACTOR_RAMBI);
+                return 1;
+            }
+            return 0;
+        case 3:
+            /* Wait out the transformation (a cutscene), then charge. */
+            if ((s_rw_t < 60) || ((me->control_state != 0x0C) && (s_rw_t < 400))) {
+                return 0;
+            }
+            if (!s_rw_lift_done) {
+                at_check(-1, "wall_found", s_rw_wall >= 0, s_rw_wall, 237);
+                if (s_rw_wall < 0) {
+                    return 1;
+                }
+                if (s_players >= 2) {
+                    s_rw_step = 5;
+                    s_rw_t = 0;
+                    return 0;
+                }
+            }
+            at_rw_place(me, RW_START_X, RW_START_Y + 10.0f, RW_START_Z);
+            s_rw_step = 4;
+            s_rw_t = 0;
+            return 0;
+        case 4: {
+            u32 tap = ((s_rw_t % 24) >= 12) && ((s_rw_t % 24) < 15);
+            u32 charge = s_rw_t >= RW_HEADBUTT_TICKS;
+            s32 wall_state = D_global_asm_807F6000[s_rw_wall].unk7C ? D_global_asm_807F6000[s_rw_wall].unk7C->unk48[0] : -1;
+            at_rw_watch();
+            if (s_rw_t == RW_HEADBUTT_TICKS) {
+                at_check(-1, "headbutt_leaves_wall", wall_state == 1, wall_state, 1);
+                at_rw_place(me, RW_START_X, RW_START_Y + 10.0f, RW_START_Z);
+                s_rw_t++;
+                return 0;
+            }
+            if ((s_rw_t <= RW_SETTLE) || ((s_rw_t > RW_HEADBUTT_TICKS) && (s_rw_t <= RW_HEADBUTT_TICKS + RW_SETTLE))) {
+                /* Placement check (CLAUDE.md rule 4): the position must still be the start. */
+                if ((s_rw_t == RW_SETTLE) || (s_rw_t == RW_HEADBUTT_TICKS + RW_SETTLE)) {
+                    f32 d2 = at_planar_dist2(me->x_position, me->z_position, RW_START_X, RW_START_Z);
+                    at_check(0, "placed_at_start", d2 < 40.0f * 40.0f, (s32)me->x_position, (s32)me->z_position);
+                }
+                return 0;
+            }
+            at_steer(0, me, RW_WALL_X, RW_WALL_Z, s_rw_sign, (tap ? B_BUTTON : 0) | (charge ? Z_TRIG : 0));
+            if (me->control_state == 0x2F) {
+                s_rw_saw_2f = 1;
+            }
+            if (charge && (wall_state >= 2)) {
+                at_check(0, "charge_entered", s_rw_saw_2f, s_rw_saw_2f, 1);
+                at_check(-1, "charge_breaks_wall", 1, (s32)(s_rw_t - RW_HEADBUTT_TICKS), RW_CHARGE_TICKS - RW_HEADBUTT_TICKS);
+                return 1;
+            }
+            if ((s_rw_t == RW_SETTLE + 25) && (s_rw_sign == 1)) {
+                /* Turning the wrong way? Then stick x is the other way round. */
+                s16 want = func_global_asm_80665DE0(RW_WALL_X, RW_WALL_Z, me->x_position, me->z_position);
+                s32 d = (want - me->y_rotation) & 0xFFF;
+                if (d > 0x800) {
+                    d = 0x1000 - d;
+                }
+                at_prefix(0);
+                recomp_printf(" what=note steer_check heading_off=%d\n", (int)d);
+                if (d > 0x300) {
+                    s_rw_sign = -1;
+                }
+            }
+            if ((me->control_state == 0x29) && (s_rw_last_cs != 0x29)) {
+                s_rw_charges++;
+            }
+            s_rw_last_cs = me->control_state;
+            if ((s_rw_t % 15) == 0) {
+                at_prefix(0);
+                recomp_printf(" what=rw cs=%d xyz=%d,%d,%d rot=%d wall_d=%d wall=%d\n", (int)me->control_state,
+                              (int)me->x_position, (int)me->y_position, (int)me->z_position, (int)me->y_rotation,
+                              (int)at_isqrt(at_planar_dist2(me->x_position, me->z_position, RW_WALL_X, RW_WALL_Z)),
+                              wall_state);
+            }
+            if (s_rw_t < RW_CHARGE_TICKS) {
+                return 0;
+            }
+            at_check(0, "charge_entered", s_rw_saw_2f, s_rw_saw_2f, 1);
+            at_check(-1, "charge_breaks_wall", 0, D_global_asm_807F6000[s_rw_wall].unk7C ? D_global_asm_807F6000[s_rw_wall].unk7C->unk48[0] : -1, 2);
+            return 1;
+        }
+        case 5: {
+            /* 2P+: player 2, a Kong, stands facing the idle Rambi 32 units away (coop_kong_carry's
+             * KC_GAP, which lifts a Kong) and presses B. Kongs lifted a Rambi in the user's session
+             * (2026-12-20); ss_carry_free (patches_ui.c) now refuses animal buddies, so player 2
+             * must do some other move (calibration: B registered) and never lift (cs 0x47). */
+            Actor *o = at_player(1);
+            if (o == NULL) {
+                at_check(1, "rambi_not_lifted", 0, 0, 1);
+                return 1;
+            }
+            if (s_rw_t == 1) {
+                at_rw_place(me, RW_CRATE_X, RW_CRATE_Y + 10.0f, RW_CRATE_Z - 60.0f);
+                at_place_facing(o, RW_CRATE_X + 32.0f, RW_CRATE_Y + 10.0f, RW_CRATE_Z - 60.0f, RW_CRATE_X,
+                                RW_CRATE_Z - 60.0f);
+                return 0;
+            }
+            if (s_rw_t < 40) {
+                return 0;
+            }
+            if (s_rw_t == 40) {
+                /* Calibration: both standing, as an offer needs; otherwise "not lifted" is empty. */
+                at_check(-1, "both_idle", (o->control_state == 0x0C) && (me->control_state == 0x0C),
+                         o->control_state, me->control_state);
+                at_prefix(1);
+                recomp_printf(" what=note lift_setup gap=%d\n",
+                              (int)at_isqrt(at_planar_dist2(o->x_position, o->z_position, me->x_position, me->z_position)));
+            }
+            if ((s_rw_t >= 41) && (s_rw_t < 44)) {
+                at_pad(1, B_BUTTON, 0, 0);
+            }
+            if (s_rw_t > 41) {
+                if (o->control_state == 0x47) {
+                    s_rw_saw_lift = 1;
+                } else if (o->control_state != 0x0C) {
+                    s_rw_saw_move = 1;
+                }
+            }
+            if (s_rw_t < 100) {
+                return 0;
+            }
+            at_check(1, "kong_b_registered", s_rw_saw_move || s_rw_saw_lift, s_rw_saw_move, 1);
+            at_check(1, "rambi_not_lifted", !s_rw_saw_lift, s_rw_saw_lift, 0);
+            s_rw_lift_done = 1;
+            s_rw_step = 3;
+            s_rw_t = 400;
+            return 0;
+        }
+    }
+    (void)i;
+    return 1;
+}
+
+/* ---- scenario: coop_tree_climb ----------------------------------------- */
+/* User, 2026-12-20: "climbing trees sometimes stalls partway through climbing".
+ *
+ * Their session log shows the stall as cs 0x59 (tree climb, handler 806DD24C, code_D78D0.c:3449)
+ * dropping from progress 3 (climbing) to progress 0 with the stick still held up, and staying
+ * there - e.g. DK Isles t=3835-3870, 35 ticks at y=643 - exactly while the OTHER player was in a
+ * jump (cs 62 there; on Japes at t=6168 player 1's jump at a tree re-grabbed player 2 the same
+ * tick). Progress 0 is set only by the grab action 806ECC48 (action 0xB, read from the ROM's
+ * action_initiation_function_list), which replays the grab animation.
+ *
+ * Why: 8072F120 (code_133A90.c:127) runs 8072F230 - "is this player at a climbable? then grab
+ * it" - for EVERY player, and is called from inside one player's tick (code_CEAE0.c:418) when that
+ * player's state has flag 0x80 (u16 at +4 of D_80750B50[cs]: the airborne states 23, 25-32, 34,
+ * 42, 62, 81, 88, 90, 142) and its unk100 is 0. The climb handler re-arms unk100 every frame:
+ * that is how single player avoids re-grabbing its own tree. A second player in the air ignores
+ * it, and re-grabs whoever is on a tree.
+ *
+ * Player 1 grabs the tree the user climbed on DK Isles (nearest climbable of type 1 to
+ * (2330, 1785)) and climbs with the stick held up; then player 2 jumps twice at the arrival point
+ * while player 1 keeps climbing. Calibration: player 2 really is airborne (cs 0x17). */
+#define TC_TREE_X 2330.0f
+#define TC_TREE_Z 1785.0f
+#define TC_FROM_X 2220.0f        /* the user walked in from here (their t=3940) */
+#define TC_FROM_Z 1716.0f
+#define TC_GAP 26.0f
+#define TC_ARRIVE_LIMIT 2400
+#define TC_GRAB_LIMIT 60
+#define TC_GRAB_TRIES 4
+#define TC_CLIMB_LIMIT 60
+#define TC_WINDOW 70
+#define TC_MIN_CLIMB 40          /* units in TC_WINDOW: about 1.5 a tick when nothing interferes */
+
+extern Struct807FDCC0 *D_global_asm_807FDCC0;
+extern u8 func_global_asm_8072F4A8(Actor *arg0, u8 arg1, f32 *arg2, f32 *arg3, f32 *arg4);
+
+static s32 s_tc_step;
+static u32 s_tc_t;
+static s32 s_tc_streak;
+static s32 s_tc_tries;
+static f32 s_tc_x, s_tc_y, s_tc_z;
+static f32 s_tc_y0;
+static s32 s_tc_regrabs;
+static s32 s_tc_last_csp;
+static s32 s_tc_jumped;
+static s32 s_tc_left;
+
+/* Teleport without the swept collision walking the actor back (see at_rw_place), facing (fx, fz). */
+static void at_place_facing(Actor *a, f32 x, f32 y, f32 z, f32 fx, f32 fz) {
+    at_place(a, x, y, z);
+    a->unk88 = x;
+    a->unk8C = y;
+    a->unk90 = z;
+    a->unkB8 = 0.0f;
+    a->y_rotation = func_global_asm_80665DE0(fx, fz, x, z);
+    a->unkEE = a->y_rotation;
+}
+
+static s32 at_tc_find_tree(void) {
+    Struct807FDCC0 *c = D_global_asm_807FDCC0;
+    f32 best = 400.0f * 400.0f;
+    s32 found = 0, n = 0;
+    while ((c != NULL) && (n < 200)) {
+        f32 x, y, z;
+        n++;
+        func_global_asm_8072F4A8(c->unk0, c->unk4, &x, &y, &z);
+        if (c->unk6 == 1) {
+            f32 d2 = at_planar_dist2(x, z, TC_TREE_X, TC_TREE_Z);
+            at_prefix(-1);
+            recomp_printf(" what=tree xyz=%d,%d,%d kind=%d range=%d trunk=%d occupied=%d\n", (int)x, (int)y, (int)z,
+                          (int)c->unk4, (int)c->unk1C, (int)c->unk20, (int)c->unk31);
+            if (d2 < best) {
+                best = d2;
+                s_tc_x = x;
+                s_tc_y = y;
+                s_tc_z = z;
+                found = 1;
+            }
+        }
+        c = c->next;
+    }
+    return found;
+}
+
+static void at_tc_place(Actor *me) {
+    f32 dx = TC_FROM_X - s_tc_x, dz = TC_FROM_Z - s_tc_z;
+    f32 len = (f32)at_isqrt(dx * dx + dz * dz);
+    if (len < 1.0f) {
+        len = 1.0f;
+    }
+    at_place_facing(me, s_tc_x + (dx / len) * TC_GAP, s_tc_y + 10.0f, s_tc_z + (dz / len) * TC_GAP, s_tc_x, s_tc_z);
+}
+
+static s32 sc_coop_tree_climb(u32 f) {
+    Actor *me = at_player(0);
+    /* Only with a second player: at_player(1) in a 1P run reads past the one-entry
+     * character_change_array, and the garbage "player" crashed the first 1P run (a read at
+     * NULL+0x1A7, 2026-12-20). In 1P this is the plain climb, the baseline. */
+    Actor *other = (s_players >= 2) ? at_player(1) : NULL;
+    if (f == 0) {
+        s_tc_step = 0;
+        s_tc_t = 0;
+        s_tc_streak = 0;
+        s_tc_tries = 0;
+        s_tc_regrabs = 0;
+        s_tc_last_csp = -1;
+        s_tc_jumped = 0;
+        s_tc_left = 0;
+    }
+    at_pads_neutral();
+    s_tc_t++;
+    if (me == NULL) {
+        return 0;
+    }
+    switch (s_tc_step) {
+        case 0:
+            if (at_gameplay_ready(s_players)) {
+                if (++s_tc_streak >= 60) {
+                    s32 ok = at_tc_find_tree();
+                    at_check(-1, "tree_found", ok, (s32)s_tc_x, (s32)s_tc_z);
+                    if (!ok) {
+                        return 1;
+                    }
+                    at_tc_place(me);
+                    s_tc_step = 1;
+                    s_tc_t = 0;
+                }
+            } else {
+                s_tc_streak = 0;
+            }
+            if (s_tc_t > TC_ARRIVE_LIMIT) {
+                at_check(-1, "arrived", 0, current_map, 0);
+                return 1;
+            }
+            return 0;
+        case 1:
+            /* Settle, then jump at the trunk with the stick toward it. */
+            if (s_tc_t < 20) {
+                return 0;
+            }
+            if (me->control_state == 0x59) {
+                at_check(0, "grabbed_tree", 1, (s32)s_tc_t, TC_GRAB_LIMIT);
+                s_tc_step = 2;
+                s_tc_t = 0;
+                return 0;
+            }
+            at_steer(0, me, s_tc_x, s_tc_z, 1, (s_tc_t >= 22 && s_tc_t < 25) ? A_BUTTON : 0);
+            if (s_tc_t > TC_GRAB_LIMIT) {
+                at_prefix(0);
+                recomp_printf(" what=note grab_miss try=%d cs=%d xyz=%d,%d,%d\n", (int)s_tc_tries, (int)me->control_state,
+                              (int)me->x_position, (int)me->y_position, (int)me->z_position);
+                if (++s_tc_tries >= TC_GRAB_TRIES) {
+                    at_check(0, "grabbed_tree", 0, me->control_state, 0x59);
+                    return 1;
+                }
+                at_tc_place(me);
+                s_tc_t = 0;
+            }
+            return 0;
+        case 2:
+            /* Climb: stick up. */
+            at_pad(0, 0, 0, 80);
+            if ((me->control_state == 0x59) && (me->control_state_progress == 3)) {
+                at_check(0, "climb_started", 1, (s32)s_tc_t, TC_CLIMB_LIMIT);
+                s_tc_y0 = me->y_position;
+                s_tc_last_csp = 3;
+                s_tc_step = 3;
+                s_tc_t = 0;
+                return 0;
+            }
+            if (s_tc_t > TC_CLIMB_LIMIT) {
+                at_check(0, "climb_started", 0, me->control_state * 100 + me->control_state_progress, 0x59 * 100 + 3);
+                return 1;
+            }
+            return 0;
+        case 3: {
+            s32 csp = me->control_state_progress;
+            at_pad(0, 0, 0, 80);
+            if (other != NULL) {
+                /* Two jumps: each is ~30 ticks of airborne states. */
+                at_pad(1, ((s_tc_t >= 2 && s_tc_t < 5) || (s_tc_t >= 36 && s_tc_t < 39)) ? A_BUTTON : 0, 0, 0);
+                if (other->control_state == 0x17) {
+                    s_tc_jumped = 1;
+                }
+            }
+            if (me->control_state != 0x59) {
+                s_tc_left = 1;
+            } else if ((csp == 0) && (s_tc_last_csp != 0)) {
+                s_tc_regrabs++;
+                at_prefix(0);
+                recomp_printf(" what=regrab n=%d y=%d other_cs=%d\n", (int)s_tc_regrabs, (int)me->y_position,
+                              other ? (int)other->control_state : -1);
+            }
+            s_tc_last_csp = (me->control_state == 0x59) ? csp : -1;
+            if ((s_tc_t % 10) == 0) {
+                at_prefix(0);
+                recomp_printf(" what=climb cs=%d csp=%d y=%d other_cs=%d\n", (int)me->control_state, (int)csp,
+                              (int)me->y_position, other ? (int)other->control_state : -1);
+            }
+            if (s_tc_t < TC_WINDOW) {
+                return 0;
+            }
+            if (other != NULL) {
+                at_check(1, "other_jumped", s_tc_jumped, s_tc_jumped, 1);
+            }
+            at_check(0, "stayed_on_tree", !s_tc_left, me->control_state, 0x59);
+            at_check(0, "no_regrab", s_tc_regrabs == 0, s_tc_regrabs, 0);
+            at_check(0, "climbed", (me->y_position - s_tc_y0) >= TC_MIN_CLIMB, (s32)(me->y_position - s_tc_y0), TC_MIN_CLIMB);
+            return 1;
+        }
+    }
+    return 1;
 }
 
 /* Pre-scan of map-bank cutscene n, before playing it out of context.

@@ -18,8 +18,8 @@
  * DK64_SS_VERSION_STR is semver (a prerelease suffix like "-alpha" is allowed); the numeric
  * fields are its major.minor.patch for the resource's FILEVERSION. */
 #define DK64_SS_VERSION_MAJOR 1
-#define DK64_SS_VERSION_MINOR 0
-#define DK64_SS_VERSION_PATCH 2
-#define DK64_SS_VERSION_STR "1.0.2"
+#define DK64_SS_VERSION_MINOR 1
+#define DK64_SS_VERSION_PATCH 0
+#define DK64_SS_VERSION_STR "1.1.0"
 
 #endif
