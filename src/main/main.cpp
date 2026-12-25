@@ -1087,6 +1087,14 @@ static void dk64_crash_recorder_install() {
     dk64_crash_write(n);
     AddVectoredExceptionHandler(1, dk64_crash_veh);
 }
+#else
+/* The crash recorder above is Windows-only (vectored exception handling, the exe's PE headers).
+ * recomp_api.cpp's map-change probe calls this unconditionally, so other platforms get a no-op:
+ * the probe's line simply carries no native frames. Found by the first Linux build (2026-12-24),
+ * which failed to link on it. */
+extern "C" void dk64_log_caller_stack(int max_frames) {
+    (void)max_frames;
+}
 #endif
 
 int main(int argc, char** argv) {
